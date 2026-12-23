@@ -25,7 +25,7 @@ abstract class CelestialLaunchExport extends net.minecraftforge.gradle.common.ut
 
 ext {
     modId = 'better_dimension_fonts'
-    modName = 'Better Dimension Fonts'
+    modName = 'Timed Dimensional Expeditions'
     modGroupId = 'com.bettercontent'
     modDescription = 'Neutral-charge dimensional fonts open real-dimension expeditions from small altars.'
 }
