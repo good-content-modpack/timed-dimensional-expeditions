@@ -57,7 +57,7 @@ class RunSavedData private constructor(
         fun load(tag: CompoundTag): RunSavedData {
             val schema = if (tag.contains("schema", Tag.TAG_INT.toInt())) tag.getInt("schema") else 0
             require(schema == SCHEMA_VERSION) {
-                "Unsupported Better Dimension Fonts run schema $schema; expected $SCHEMA_VERSION. Refusing to rewrite world data."
+                "Unsupported Timed Dimensional Expeditions run schema $schema; expected $SCHEMA_VERSION. Refusing to rewrite world data."
             }
             val loaded = linkedMapOf<UUID, RunRecord>()
             val list = tag.getList("runs", CompoundTag.TAG_COMPOUND.toInt())

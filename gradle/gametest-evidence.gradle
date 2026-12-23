@@ -27,7 +27,7 @@ tasks.matching { it.name == 'runGameTestServer' }.configureEach {
         systemProperty 'better_dimension_fonts.gametest.selection', dimensionDrinkGameTestSelection
         systemProperty 'bc.gametest.better_dimension_fonts.runId', gameTestRunId
         java.nio.file.Files.deleteIfExists(executionReport.toPath())
-        logger.lifecycle("Better Dimension Fonts GameTest profile ${dimensionDrinkGameTestSelection}; fixture ${gameTestRunDirectory}")
+        logger.lifecycle("Timed Dimensional Expeditions GameTest profile ${dimensionDrinkGameTestSelection}; fixture ${gameTestRunDirectory}")
     }
     doLast {
         def expectedProfile = file("gametest/profiles/${dimensionDrinkGameTestSelection}.txt")

@@ -46,7 +46,7 @@ def betterContentJar = { String repository, String artifact ->
         ? file("../${repository}/build/libs/${artifact}")
         : file(directory).toPath().resolve(artifact).toFile()
     if (!jar.isFile()) {
-        throw new GradleException("Missing Better Content provider ${artifact} at ${jar}; prepare BC_CUSTOM_MOD_JAR_DIR or build ${repository} first")
+        throw new GradleException("Missing Good Content provider ${artifact} at ${jar}; prepare BC_CUSTOM_MOD_JAR_DIR or build ${repository} first")
     }
     jar
 }
@@ -81,7 +81,7 @@ def explicitGameTestSelection = findProperty('dimensionDrinkGameTestSelection')?
 ext.dimensionDrinkGameTestSelection = explicitGameTestSelection ?: 'all'
 def supportedSelections = ['all', 'smoke', 'run', 'activation', 'rewards', 'void', 'data', 'template', 'multiplayer', 'commands', 'runtime', 'celestial']
 if (!supportedSelections.contains(dimensionDrinkGameTestSelection)) {
-    throw new GradleException("Unknown Better Dimension Fonts GameTest selection: ${dimensionDrinkGameTestSelection}")
+    throw new GradleException("Unknown Timed Dimensional Expeditions GameTest selection: ${dimensionDrinkGameTestSelection}")
 }
 
 gradle.projectsEvaluated {

@@ -132,7 +132,7 @@ class FontLocationSavedData private constructor(
         fun load(tag: CompoundTag): FontLocationSavedData {
             val schema = if (tag.contains("schema", Tag.TAG_INT.toInt())) tag.getInt("schema") else 0
             require(schema == SCHEMA_VERSION) {
-                "Unsupported Better Dimension Fonts font-location schema $schema; expected $SCHEMA_VERSION"
+                "Unsupported Timed Dimensional Expeditions font-location schema $schema; expected $SCHEMA_VERSION"
             }
             val locations = linkedMapOf<String, FontLocation>()
             val list = tag.getList("locations", Tag.TAG_COMPOUND.toInt())
