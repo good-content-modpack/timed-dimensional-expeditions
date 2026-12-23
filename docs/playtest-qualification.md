@@ -1,4 +1,4 @@
-# Better Dimension Fonts: playtest qualification inventory (authoring only)
+# Timed Dimensional Expeditions — playtest qualification inventory (authoring only)
 
 **Status:** source-level inventory and one authored regression test; no test, build, GameTest, native fixture, or full-pack campaign was run for this document. Build 69 is the selected *reference candidate*, not proof that this checkout's source or a newly compiled JAR is included in that candidate. Match candidate hashes and deployed mod list before attributing any result to shipped bits. The friends' Lineage world has not started.
 
