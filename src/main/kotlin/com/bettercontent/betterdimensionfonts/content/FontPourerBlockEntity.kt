@@ -18,6 +18,12 @@ import net.minecraftforge.fluids.FluidStack
 import net.minecraftforge.fluids.capability.IFluidHandler
 import net.minecraftforge.fluids.capability.templates.FluidTank
 
+private const val CHARGE_PER_MB = 48
+
+// Only spend whole millibuckets that fit, leaving smaller deficits for the next tick.
+internal fun libationToPour(missingCharge: Int, availableMb: Int): Int =
+    minOf(missingCharge.coerceAtLeast(0) / CHARGE_PER_MB, availableMb)
+
 class FontPourerBlockEntity(pos: BlockPos, state: BlockState) :
     BlockEntity(ModBlockEntities.FONT_POURER.get(), pos, state) {
     private val tank = object : FluidTank(4000) {
@@ -30,7 +36,6 @@ class FontPourerBlockEntity(pos: BlockPos, state: BlockState) :
         }
     }
     private var fluidCapability: LazyOptional<IFluidHandler> = LazyOptional.of { tank }
-    private var tickPhase = 0
 
     fun fluidHandler(): IFluidHandler = tank
 
@@ -43,25 +48,22 @@ class FontPourerBlockEntity(pos: BlockPos, state: BlockState) :
     }
 
     fun serverTick() {
-        // Freeze the partial pour cycle as well as fluid/charge; no refill or catch-up at dawn.
-        if (com.bettercontent.betterdimensionfonts.runtime.CelestialIntegration.isOpenWays(level)) return
-        if (++tickPhase < 12) return
-        tickPhase = 0
-        if (!isPouring()) return
+        if (tank.isEmpty || !isPouring()) return
         val font = level?.getBlockEntity(blockPos.below(2)) as? ObeliskBlockEntity ?: return
-        if (font.restoreRunCharge(48) == 48) tank.drain(1, IFluidHandler.FluidAction.EXECUTE)
+        val amount = libationToPour(font.getModifiedMaxStorage() - font.getChargeStored(), tank.fluidAmount)
+        if (amount == 0) return
+        val restored = font.restoreRunCharge(amount * CHARGE_PER_MB)
+        tank.drain(restored / CHARGE_PER_MB, IFluidHandler.FluidAction.EXECUTE)
     }
 
     override fun load(tag: CompoundTag) {
         super.load(tag)
         tank.readFromNBT(tag.getCompound("Libation"))
-        tickPhase = tag.getInt("TickPhase").coerceIn(0, 11)
     }
 
     override fun saveAdditional(tag: CompoundTag) {
         super.saveAdditional(tag)
         tag.put("Libation", tank.writeToNBT(CompoundTag()))
-        tag.putInt("TickPhase", tickPhase)
     }
 
     override fun getUpdateTag(): CompoundTag = saveWithoutMetadata()
