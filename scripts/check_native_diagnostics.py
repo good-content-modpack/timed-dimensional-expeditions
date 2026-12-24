@@ -77,7 +77,7 @@ def validate_compat_inputs(jar, targets=None, client_targets=()):
     Side placement, package and loader policy must still match the inspected source.
     """
     targets = TARGETS if targets is None else targets
-    name = 'better_compat_fixes.mixins.json'
+    name = 'cross_mod_fixes.mixins.json'
     context = f'{jar.filename or "<in-memory archive>"}!/{name}'
     try:
         config = json.loads(read_entry(jar, name))
@@ -86,9 +86,9 @@ def validate_compat_inputs(jar, targets=None, client_targets=()):
     if not isinstance(config, dict):
         raise ValueError(f'{context}: descriptor must be an object')
     expected_fields = {'required': False, 'minVersion': '0.8',
-                       'package': 'com.bettercontent.bettercompatfixes.mixin',
+                       'package': 'com.goodcontent.crossmodfixes.mixin',
                        # Producer plugin is outside the reserved Mixin namespace.
-                       'plugin': 'com.bettercontent.bettercompatfixes.compat.plugin.BetterContentMixinPlugin',
+                       'plugin': 'com.goodcontent.crossmodfixes.compat.plugin.BetterContentMixinPlugin',
                        'compatibilityLevel': 'JAVA_17'}
     for key, expected in expected_fields.items():
         if config.get(key) != expected or (key == 'required' and config[key] is not False):
@@ -137,7 +137,7 @@ def validate_inputs(client=False):
     with zipfile.ZipFile(module_file('fmlloader', 'f5e1a5315fd58dac53a85327f29eb1dafbe326cd')) as jar:
         check_hash(jar.read('net/minecraftforge/fml/loading/FMLConfig.class'), '65ac0669310f3a98e1de85654c124f535acacd721f7bfeec80db3001d3ef2cd0')
         check_hash(jar.read('net/minecraftforge/fml/loading/moddiscovery/ModFileParser.class'), 'cd22bc9b84fecd997b60e42e9a667bc0c4c3a65469500aa6a9f683829072389c')
-    with zipfile.ZipFile(provider('better-compat-fixes', 'better-compat-fixes-0.1.9.jar')) as jar:
+    with zipfile.ZipFile(provider('cross-mod-fixes-and-tweaks', 'cross-mod-fixes-and-tweaks-0.1.9.jar')) as jar:
         validate_compat_inputs(jar, client_targets={TARGETS[target][1] for target in CLIENT_TARGETS})
     with zipfile.ZipFile(provider('better-celestial-events', 'better-celestial-events-0.1.0.jar')) as jar:
         check_hash(jar.read('better_celestial_events.mixins.json'), '99f22292a3e93963902bb53ce18a09633b6f205cfe3fc98feb994cd39030216f')
@@ -174,7 +174,7 @@ def classify(thread, logger, message, metadata, contexts):
                 continue
             if mod not in metadata['mods'] and message in (
                 f'Error loading class: {target.replace(".", "/")} (java.lang.ClassNotFoundException: {target})',
-                f'@Mixin target {target} was not found better_compat_fixes.mixins.json:{mixin}'):
+                f'@Mixin target {target} was not found cross_mod_fixes.mixins.json:{mixin}'):
                 return 'absent-optional-target'
         if ('better_celestial_events' in metadata['mods'] and 'sleepingoverhaul' not in metadata['mods']
                 and message == f'Error loading class: {SLEEP.replace(".", "/")} (java.lang.ClassNotFoundException: {SLEEP})'):

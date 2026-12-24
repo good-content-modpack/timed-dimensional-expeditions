@@ -24,9 +24,9 @@ abstract class CelestialLaunchExport extends net.minecraftforge.gradle.common.ut
 }
 
 ext {
-    modId = 'better_dimension_fonts'
+    modId = 'timed_expeditions'
     modName = 'Timed Dimensional Expeditions'
-    modGroupId = 'com.bettercontent'
+    modGroupId = 'com.goodcontent'
     modDescription = 'Neutral-charge dimensional fonts open real-dimension expeditions from small altars.'
 }
 
@@ -54,25 +54,25 @@ def betterContentJar = { String repository, String artifact ->
 repositories {
     ivy {
         name = 'betterGameplayNoticesLocal'
-        url = uri(betterContentJar('better-gameplay-notices', 'better-gameplay-notices-1.0.1.jar').parentFile)
+        url = uri(betterContentJar('hud-notification-library', 'hud-notification-library-1.0.1.jar').parentFile)
         patternLayout { artifact('[artifact]-[revision].[ext]') }
         metadataSources { artifact() }
-        content { includeGroup('bettercontent.notices.local') }
+        content { includeGroup('goodcontent.notices.local') }
     }
     ivy {
         name = 'betterCelestialEventsLocal'
         url = uri(betterContentJar('better-celestial-events', 'better-celestial-events-0.1.0.jar').parentFile)
         patternLayout { artifact('[artifact]-[revision].[ext]') }
         metadataSources { artifact() }
-        content { includeGroup('bettercontent.celestial.local') }
+        content { includeGroup('goodcontent.celestial.local') }
     }
     maven { url = 'https://maven.llamalad7.mixinextras.org/releases/' }
     ivy {
         name = 'betterContentFixesLocal'
-        url = uri(betterContentJar('better-compat-fixes', 'better-compat-fixes-0.1.9.jar').parentFile)
+        url = uri(betterContentJar('cross-mod-fixes-and-tweaks', 'cross-mod-fixes-and-tweaks-0.1.9.jar').parentFile)
         patternLayout { artifact('[artifact]-[revision].[ext]') }
         metadataSources { artifact() }
-        content { includeGroup('bettercontent.local') }
+        content { includeGroup('goodcontent.local') }
     }
 }
 
@@ -94,22 +94,22 @@ dependencies {
     def mantleDep = 'curse.maven:mantle-74924:9446748'
     def tconstructDep = 'curse.maven:tinkers-construct-74072:8944121'
 
-    compileOnly fg.deobf('bettercontent.celestial.local:better-celestial-events:0.1.0')
+    compileOnly fg.deobf('goodcontent.celestial.local:better-celestial-events:0.1.0')
     if ((findProperty('dimensionDrinkIncludeCelestialRuntime') ?: 'false').toString().toBoolean()) {
-        runtimeOnly fg.deobf('bettercontent.celestial.local:better-celestial-events:0.1.0')
+        runtimeOnly fg.deobf('goodcontent.celestial.local:better-celestial-events:0.1.0')
     }
     compileOnly fg.deobf(mantleDep)
     compileOnly fg.deobf(tconstructDep)
-    compileOnly fg.deobf('bettercontent.local:better-compat-fixes:0.1.9')
+    compileOnly fg.deobf('goodcontent.local:cross-mod-fixes-and-tweaks:0.1.9')
     // Forge dev runs load declared mandatory dependencies from runtimeOnly; testRuntimeOnly
     // alone is not part of the GameTestServer launch classpath.
-    runtimeOnly fg.deobf('bettercontent.local:better-compat-fixes:0.1.9')
-    runtimeOnly fg.deobf('bettercontent.notices.local:better-gameplay-notices:1.0.1')
+    runtimeOnly fg.deobf('goodcontent.local:cross-mod-fixes-and-tweaks:0.1.9')
+    runtimeOnly fg.deobf('goodcontent.notices.local:hud-notification-library:1.0.1')
     // Better Content Fixes uses MixinExtras at runtime. The provider's reobfuscated
     // development JAR does not expose that nested dependency to ForgeGradle runs.
     runtimeOnly 'io.github.llamalad7:mixinextras-forge:0.5.4'
-    testCompileOnly fg.deobf('bettercontent.local:better-compat-fixes:0.1.9')
-    testRuntimeOnly fg.deobf('bettercontent.local:better-compat-fixes:0.1.9')
+    testCompileOnly fg.deobf('goodcontent.local:cross-mod-fixes-and-tweaks:0.1.9')
+    testRuntimeOnly fg.deobf('goodcontent.local:cross-mod-fixes-and-tweaks:0.1.9')
     if ((findProperty('dimensionDrinkIncludeCompatRuntime') ?: 'false').toString().toBoolean()) {
         runtimeOnly fg.deobf(mantleDep)
         runtimeOnly fg.deobf(tconstructDep)
@@ -146,7 +146,7 @@ gradle.taskGraph.whenReady { graph ->
     }
     if (required != null) project.ext.dimensionDrinkGameTestSelection = required
     if ((full || smoke) && dimensionDrinkGameTestNamespaces != modId) {
-        throw new GradleException('Verification requires the better_dimension_fonts GameTest namespace')
+        throw new GradleException('Verification requires the timed_expeditions GameTest namespace')
     }
 }
 
@@ -205,13 +205,13 @@ dependencies {
 // A real generated refmap is a required native bootstrap input, never an ignored warning.
 tasks.named('compileJava', JavaCompile) {
     options.incremental = false
-    outputs.file(layout.buildDirectory.file('tmp/compileJava/better_dimension_fonts.refmap.json'))
+    outputs.file(layout.buildDirectory.file('tmp/compileJava/timed_expeditions.refmap.json'))
 }
 tasks.named('processNativeFixtureResources') {
     dependsOn tasks.named('compileJava')
-    from(layout.buildDirectory.file('tmp/compileJava/better_dimension_fonts.refmap.json'))
+    from(layout.buildDirectory.file('tmp/compileJava/timed_expeditions.refmap.json'))
     doLast {
-        if (!layout.buildDirectory.file('resources/nativeFixture/better_dimension_fonts.refmap.json').get().asFile.isFile())
+        if (!layout.buildDirectory.file('resources/nativeFixture/timed_expeditions.refmap.json').get().asFile.isFile())
             throw new GradleException('Missing freshly generated native Font refmap')
     }
 }
@@ -227,7 +227,7 @@ minecraft.runs {
         property 'java.net.preferIPv6Addresses', 'false'
         property 'betterDimensionFonts.nativeFixture', 'true'
         property 'terminal.jline', 'false'
-        mods { better_dimension_fonts_native_fixture { source sourceSets.nativeFixture } }
+        mods { timed_expeditions_native_fixture { source sourceSets.nativeFixture } }
     }
     visualServer {
         parent minecraft.runs.server
@@ -241,8 +241,8 @@ minecraft.runs {
         property 'betterDimensionFonts.nativeFixture', 'true'
         property 'terminal.jline', 'false'
         mods {
-            better_dimension_fonts_native_fixture { source sourceSets.nativeFixture }
-            better_dimension_fonts_visual_harness { source sourceSets.visualHarness }
+            timed_expeditions_native_fixture { source sourceSets.nativeFixture }
+            timed_expeditions_visual_harness { source sourceSets.visualHarness }
         }
     }
     visualClient {
@@ -257,8 +257,8 @@ minecraft.runs {
         property 'betterDimensionFonts.nativeFixture', 'true'
         property 'terminal.jline', 'false'
         mods {
-            better_dimension_fonts_native_fixture { source sourceSets.nativeFixture }
-            better_dimension_fonts_visual_harness { source sourceSets.visualHarness }
+            timed_expeditions_native_fixture { source sourceSets.nativeFixture }
+            timed_expeditions_visual_harness { source sourceSets.visualHarness }
         }
     }
 }
@@ -280,8 +280,8 @@ tasks.register('prepareCelestialVisualHarness') {
         }
         launch.providers = [
             'better-celestial-events': ['better-celestial-events', 'better-celestial-events-0.1.0.jar'],
-            'better-gameplay-notices': ['better-gameplay-notices', 'better-gameplay-notices-1.0.1.jar'],
-            'better-compat-fixes': ['better-compat-fixes', 'better-compat-fixes-0.1.9.jar']
+            'hud-notification-library': ['hud-notification-library', 'hud-notification-library-1.0.1.jar'],
+            'cross-mod-fixes-and-tweaks': ['cross-mod-fixes-and-tweaks', 'cross-mod-fixes-and-tweaks-0.1.9.jar']
         ].collectEntries { id, artifact ->
             def jar = betterContentJar(artifact[0], artifact[1])
             [(id): [path: jar.absolutePath, sha256: java.security.MessageDigest.getInstance('SHA-256').digest(jar.bytes).encodeHex().toString()]]

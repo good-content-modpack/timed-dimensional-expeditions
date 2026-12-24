@@ -97,7 +97,7 @@ def main():
 
     def prepare_definition(directory):
         (directory / "native-diagnostic-nonce").write_text(uuid.uuid4().hex)
-        target = directory / "config/better_dimension_fonts/fonts/nether.json"
+        target = directory / "config/timed_expeditions/fonts/nether.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(definition, indent=2) + "\n")
 

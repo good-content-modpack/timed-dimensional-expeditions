@@ -1,0 +1,6 @@
+{
+  "type": "timed_expeditions:dimensional_font",
+  "biomes": "#timed_expeditions:has_structure/dimensional_font",
+  "spawn_overrides": {},
+  "step": "surface_structures"
+}

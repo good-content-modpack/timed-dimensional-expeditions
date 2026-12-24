@@ -2,7 +2,7 @@ import groovy.json.JsonSlurper
 
 // The expected profile is reviewed alongside tests; the reporter records runtime IDs.
 def executionReport = new File(gameTestRunDirectory, 'execution.json')
-minecraft.runs.gameTestServer.property('bc.gametest.better_dimension_fonts.report', executionReport.absolutePath)
+minecraft.runs.gameTestServer.property('bc.gametest.timed_expeditions.report', executionReport.absolutePath)
 
 def validateExecution = { File reportFile, List<String> expected, String profile, String runId ->
     if (!expected || expected.toSet().size() != expected.size()) {
@@ -24,8 +24,8 @@ def validateExecution = { File reportFile, List<String> expected, String profile
 
 tasks.matching { it.name == 'runGameTestServer' }.configureEach {
     doFirst {
-        systemProperty 'better_dimension_fonts.gametest.selection', dimensionDrinkGameTestSelection
-        systemProperty 'bc.gametest.better_dimension_fonts.runId', gameTestRunId
+        systemProperty 'timed_expeditions.gametest.selection', dimensionDrinkGameTestSelection
+        systemProperty 'bc.gametest.timed_expeditions.runId', gameTestRunId
         java.nio.file.Files.deleteIfExists(executionReport.toPath())
         logger.lifecycle("Timed Dimensional Expeditions GameTest profile ${dimensionDrinkGameTestSelection}; fixture ${gameTestRunDirectory}")
     }

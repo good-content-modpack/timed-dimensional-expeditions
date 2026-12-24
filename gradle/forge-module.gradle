@@ -37,8 +37,8 @@ dependencies {
 }
 
 mixin {
-    add sourceSets.main, 'better_dimension_fonts.refmap.json'
-    config 'better_dimension_fonts.mixins.json'
+    add sourceSets.main, 'timed_expeditions.refmap.json'
+    config 'timed_expeditions.mixins.json'
 }
 
 minecraft {

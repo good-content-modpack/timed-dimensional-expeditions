@@ -1,0 +1,7 @@
+{
+  "variants": {
+    "": {
+      "model": "timed_expeditions:block/aether_libation"
+    }
+  }
+}

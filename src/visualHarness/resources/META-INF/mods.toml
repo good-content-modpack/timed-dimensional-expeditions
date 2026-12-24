@@ -2,12 +2,12 @@ modLoader="javafml"
 loaderVersion="[47,)"
 license="All Rights Reserved"
 [[mods]]
-modId="better_dimension_fonts_visual_harness"
+modId="timed_expeditions_visual_harness"
 version="1"
 displayName="Better Dimension Fonts Visual Harness"
 description='''Non-shipping real-client screenshot harness for dimensional Font sites.'''
-[[dependencies.better_dimension_fonts_visual_harness]]
-modId="better_dimension_fonts"
+[[dependencies.timed_expeditions_visual_harness]]
+modId="timed_expeditions"
 mandatory=true
 versionRange="[1.0.0,)"
 ordering="AFTER"
