@@ -37,6 +37,9 @@ import net.minecraftforge.eventbus.api.EventPriority
 import net.minecraftforge.eventbus.api.SubscribeEvent
 import java.util.UUID
 
+internal fun isBoundAetherFall(dimension: String, y: Double, floor: Int, active: Boolean): Boolean =
+    active && dimension == "aether:the_aether" && y <= floor
+
 /** Owns dimensional-font sessions, entry charging, active drain, and safe returns. */
 object RunRegistry : RunService {
     private const val MAX_ACTIVE_SESSIONS = 128
@@ -257,6 +260,22 @@ object RunRegistry : RunService {
         RunSavedData.get(event.server).replaceAll(runs.values)
         if (restored.isNotEmpty()) {
             logger.info("Restored {} dimensional font sessions dormant without chunk tickets", restored.size)
+        }
+    }
+
+    // Aether transfers falling players at the tail of Entity.tick. Extract first, while
+    // the traveler and companions are still in the expedition dimension.
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    fun onAetherFall(event: TickEvent.PlayerTickEvent) {
+        if (event.phase != TickEvent.Phase.START) return
+        val player = event.player as? ServerPlayer ?: return
+        val level = player.serverLevel()
+        if (player.y > level.minBuildHeight || !player.isAlive || player.isSpectator) return
+        val run = mutableRunForPlayer(player.uuid) ?: return
+        if (run.backendLevelKey != level.dimension() || player.uuid in returningPlayers) return
+        if (isBoundAetherFall(level.dimension().location().toString(), player.y, level.minBuildHeight,
+                player.uuid in run.activePlayers)) {
+            returnPlayer(player)
         }
     }
 
