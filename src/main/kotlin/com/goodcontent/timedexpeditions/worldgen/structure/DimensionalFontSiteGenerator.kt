@@ -29,7 +29,7 @@ import kotlin.math.max
  * callback chunk bookkeeping cannot change the result.
  */
 object DimensionalFontSiteGenerator {
-    const val LAYOUT_VERSION = 4
+    const val LAYOUT_VERSION = 5
     const val SITE_RADIUS = 32
     const val COURT_RADIUS = 5
     const val ALTAR_RADIUS = 3
@@ -49,12 +49,16 @@ object DimensionalFontSiteGenerator {
         center: BlockPos,
         siteSeed: Long,
         definition: ObeliskDefinition,
-        maxCharge: Double
+        maxCharge: Double,
+        layoutVersion: Int
     ) {
+        // Already-started v4 sites must finish their remaining slices with their original layout.
+        val landmark = if (layoutVersion == 5) FontLandmark.forId(definition.id) else null
         placeLocalDressing(level, box, center, siteSeed, definition)
         if (box.isInside(center.offset(0, 3, 0))) {
-            placeCenter(level, box, center, siteSeed, definition, maxCharge)
+            placeCenter(level, box, center, siteSeed, definition, maxCharge, landmark == null)
         }
+        landmark?.place(level, box, center, siteSeed)
     }
 
     internal fun centerFitsStartChunk(center: BlockPos): Boolean {
@@ -91,7 +95,8 @@ object DimensionalFontSiteGenerator {
         center: BlockPos,
         siteSeed: Long,
         definition: ObeliskDefinition,
-        maxCharge: Double
+        maxCharge: Double,
+        useFrame: Boolean
     ) {
         require(centerFitsStartChunk(center)) { "Dimensional font center must fit inside its start chunk" }
 
@@ -134,7 +139,7 @@ object DimensionalFontSiteGenerator {
             setBoxed(level, box, fontPos.above(dy), Blocks.AIR.defaultBlockState())
         }
 
-        placeCenterDetails(level, box, center, siteSeed, definition)
+        placeCenterDetails(level, box, center, siteSeed, definition, useFrame)
         (level.getBlockEntity(fontPos) as? ObeliskBlockEntity)
             ?.initializeGeneratedFont(definition.id, maxCharge)
     }
@@ -152,10 +157,11 @@ object DimensionalFontSiteGenerator {
         box: BoundingBox,
         center: BlockPos,
         siteSeed: Long,
-        definition: ObeliskDefinition
+        definition: ObeliskDefinition,
+        useFrame: Boolean
     ) {
         val supportY = center.y + 4
-        val strippedLog = strippedLogForBiome(level, center)
+        val strippedLog = if (useFrame) strippedLogForBiome(level, center) else null
         if (strippedLog != null) {
             listOf(-2 to -2, -2 to 2, 2 to -2, 2 to 2).forEach { (dx, dz) ->
                 // The corner floor is at center.y. Start directly above it so the

@@ -40,6 +40,15 @@ public final class FontVisualScreenshot {
                 || !minecraft.level.hasChunkAt(minecraft.player.blockPosition()) || ++settleTicks < 35) return;
         String fileName = pending;
         pending = null;
+        if (net.minecraftforge.fml.ModList.get().isLoaded("better_celestial_events")) logCelestial(minecraft, fileName);
+        Screenshot.grab(minecraft.gameDirectory, fileName, minecraft.getMainRenderTarget(), message -> {
+            Path output = minecraft.gameDirectory.toPath().resolve("screenshots").resolve(fileName);
+            if (!Files.isRegularFile(output)) throw new IllegalStateException("Font screenshot failed: " + message.getString());
+            System.out.println("FONT_VISUAL captured " + output.toAbsolutePath());
+        });
+    }
+
+    private static void logCelestial(Minecraft minecraft, String fileName) {
         var snapshot = com.bettercontent.celestial.api.CelestialEventsApi.clientSnapshot();
         var moonResource = com.bettercontent.celestial.client.MoonPresentation.texture(
                 new net.minecraft.resources.ResourceLocation("minecraft", "textures/environment/moon_phases.png"));
@@ -71,10 +80,5 @@ public final class FontVisualScreenshot {
                 + " font_max=" + (font == null ? -1 : font.getMaxChargeStored())
                 + " font_ready=" + (font != null && font.isReadyToOpen()) + " font_free=" + (font != null && font.isOpenWaysAvailable())
                 + " return_seen=" + (seal != null) + " return_free=" + (seal != null && seal.isOpenWaysAvailable()));
-        Screenshot.grab(minecraft.gameDirectory, fileName, minecraft.getMainRenderTarget(), message -> {
-            Path output = minecraft.gameDirectory.toPath().resolve("screenshots").resolve(fileName);
-            if (!Files.isRegularFile(output)) throw new IllegalStateException("Font screenshot failed: " + message.getString());
-            System.out.println("FONT_VISUAL captured " + output.toAbsolutePath());
-        });
     }
 }

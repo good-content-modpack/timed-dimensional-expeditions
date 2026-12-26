@@ -1,5 +1,6 @@
 package com.goodcontent.timedexpeditions.data
 
+import com.google.gson.Gson
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -30,16 +31,25 @@ class CanonicalTargetResolverTest {
     }
 
     @Test
-    fun coordinateScaleUsesCanonicalNetherDimension() {
+    fun defaultScalePreservesWorldCoordinatesAndRespectsExplicitOverrides() {
         val definition = ObeliskDefinition(
             id = "nether",
             displayName = "Nether",
             instanceTemplateId = "minecraft:the_nether"
         )
 
-        assertEquals(0.125, CanonicalTargetResolver.coordinateScale(definition))
-        assertEquals(0.125, CanonicalTargetResolver.defaultCoordinateScale("minecraft:the_nether"))
-        assertEquals(1.0, CanonicalTargetResolver.defaultCoordinateScale("minecraft:overworld"))
+        assertEquals(1.0, CanonicalTargetResolver.coordinateScale(definition))
+        assertEquals(1.0, CanonicalTargetResolver.coordinateScale(definition.copy(targetDimension = "minecraft:overworld")))
+        assertEquals(0.125, CanonicalTargetResolver.coordinateScale(definition.copy(coordinateScale = 0.125)))
+    }
+
+    @Test
+    fun bundledFontScalesMatchAcrossDestinations() {
+        for (id in listOf("nether", "aether", "bumblezone", "overworld")) {
+            val stream = assertNotNull(javaClass.getResourceAsStream("/defaults/fonts/$id.json"))
+            val definition = stream.bufferedReader().use { Gson().fromJson(it, ObeliskDefinition::class.java) }
+            assertEquals(1.0, definition.coordinateScale, id)
+        }
     }
 
     @Test

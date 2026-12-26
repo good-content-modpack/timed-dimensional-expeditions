@@ -16,6 +16,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.RegisterCommandsEvent;
@@ -78,15 +79,40 @@ public final class FontVisualHarness {
                                         StringArgumentType.getString(context, "name")))))));
     }
 
+    // Inspect actual worldgen, including vegetation generated after the structure stage.
+    private static int visitGenerated(ServerPlayer player, String font) {
+        ServerLevel level = player.serverLevel();
+        ChunkPos spawn = new ChunkPos(level.getSharedSpawnPos());
+        for (int radius = 0; radius <= 18; radius++) {
+            for (int i = -radius; i <= radius; i++) for (int j = -radius; j <= radius; j++) {
+                if (Math.max(Math.abs(i), Math.abs(j)) != radius) continue;
+                var chunk = level.getChunk(spawn.x + i, spawn.z + j,
+                        net.minecraft.world.level.chunk.ChunkStatus.STRUCTURE_STARTS, true);
+                for (var start : chunk.getAllStarts().values()) for (var piece : start.getPieces()) {
+                    if (!(piece instanceof DimensionalFontStructurePiece site) || !font.equals(site.getFontDefinitionId())) continue;
+                    center = site.getFontCenter();
+                    if (!(level.getBlockEntity(center.above(3)) instanceof com.goodcontent.timedexpeditions.content.ObeliskBlockEntity))
+                        throw new IllegalStateException("Missing generated Font at " + center);
+                    System.out.println("FONT_VISUAL generated=" + font + " center=" + center + " biome="
+                            + level.getBiome(center).unwrapKey().orElseThrow().location());
+                    return view(player, "approach");
+                }
+            }
+        }
+        throw new IllegalStateException("No generated " + font + " near spawn");
+    }
+
     private static int prepare(final ServerPlayer player, final String font, final String biome) {
+        if (FONTS.contains(font) && biome.equals("generated")) return visitGenerated(player, font);
         if (!FONTS.contains(font) || !(biome.equals("forest") || biome.equals("desert"))) {
-            player.sendSystemMessage(Component.literal("Use nether/aether/bumblezone and forest/desert."));
+            player.sendSystemMessage(Component.literal("Use nether/aether/bumblezone and forest/desert/generated."));
             return 0;
         }
         ServerLevel level = player.serverLevel();
         int x = Math.floorDiv(player.blockPosition().getX() + 80, 16) * 16 + 8;
         int z = Math.floorDiv(player.blockPosition().getZ() - 80, 16) * 16 + 8;
-        int y = 80;
+        boolean landmark = !net.minecraftforge.fml.ModList.get().isLoaded("better_celestial_events");
+        int y = landmark ? level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) - 1 : 80;
         center = new BlockPos(x, y, z);
         if (ObeliskDataManager.INSTANCE.getObelisk(font) == null) {
             player.sendSystemMessage(Component.literal("Font definition unavailable in the visual runtime: " + font));
@@ -96,7 +122,7 @@ public final class FontVisualHarness {
             for (int dz = -33; dz <= 33; dz++) {
                 BlockPos floor = center.offset(dx, 0, dz);
                 level.setBlock(floor, Blocks.GRASS_BLOCK.defaultBlockState(), 3);
-                for (int height = 1; height <= 13; height++)
+                for (int height = 1; height <= (landmark ? 22 : 13); height++)
                     level.setBlock(floor.above(height), Blocks.AIR.defaultBlockState(), 3);
             }
         }
@@ -115,10 +141,13 @@ public final class FontVisualHarness {
                 ChunkPos slice = new ChunkPos(chunkX, chunkZ);
                 BoundingBox box = new BoundingBox(slice.getMinBlockX(), level.getMinBuildHeight(), slice.getMinBlockZ(),
                         slice.getMaxBlockX(), level.getMaxBuildHeight() - 1, slice.getMaxBlockZ());
+                if (landmark) Heightmap.primeHeightmaps(level.getChunk(chunkX, chunkZ),
+                        java.util.EnumSet.of(Heightmap.Types.WORLD_SURFACE_WG));
                 piece.postProcess(level, level.structureManager(), level.getChunkSource().getGenerator(),
                         RandomSource.create(0x464f4e5456495355L), box, slice, BlockPos.ZERO);
             }
         }
+        if (landmark) return view(player, "approach");
         BlockPos returnControl = center.offset(3, 3, 0);
         level.setBlock(returnControl.below(), Blocks.OXIDIZED_COPPER.defaultBlockState(), 3);
         level.setBlock(returnControl, com.goodcontent.timedexpeditions.registry.ModBlocks.INSTANCE.getRETURN_FONT().get().defaultBlockState(), 3);
@@ -175,6 +204,18 @@ public final class FontVisualHarness {
         if (center == null) return 0;
         double x; double y; double z; float yaw; float pitch;
         switch (angle) {
+            case "approach" -> {
+                x = center.getX() + 0.5; y = center.getY() + 1.1; z = center.getZ() + 25.5;
+                yaw = 180; pitch = -14;
+            }
+            case "ridge" -> {
+                x = center.getX() - 17.5; y = center.getY() + 13; z = center.getZ() + 22.5;
+                yaw = -141; pitch = 17;
+            }
+            case "distant" -> {
+                x = center.getX() + 30.5; y = center.getY() + 2; z = center.getZ() - 39.5;
+                yaw = 36.87f; pitch = -5;
+            }
             case "close" -> {
                 // Separate real Creative observers so neither camera sits inside the other's head.
                 boolean secondObserver = player.getGameProfile().getName().equals("FontB");
@@ -196,6 +237,10 @@ public final class FontVisualHarness {
                 x = center.getX() + 7.5; y = center.getY() + 8.5; z = center.getZ() + 13.5;
                 yaw = 150.0f; pitch = 22.0f;
             }
+            case "plan" -> {
+                x = center.getX() + 0.5; y = center.getY() + 41; z = center.getZ() + 0.5;
+                yaw = 180; pitch = 90;
+            }
             case "overhead" -> {
                 x = center.getX() + 0.5; y = center.getY() + 24.5; z = center.getZ() + 13.5;
                 yaw = 180.0f; pitch = 59.0f;
@@ -205,6 +250,13 @@ public final class FontVisualHarness {
                 yaw = 180.0f; pitch = 28.0f;
             }
             default -> { return 0; }
+        }
+        if (angle.equals("approach") || angle.equals("distant") || angle.equals("ridge")) {
+            double floor = player.serverLevel().getHeight(Heightmap.Types.WORLD_SURFACE,
+                    (int)Math.floor(x), (int)Math.floor(z));
+            y = Math.max(y, floor + (angle.equals("ridge") ? 5 : 0.1));
+            double distance = Math.hypot(x - center.getX() - 0.5, z - center.getZ() - 0.5);
+            pitch = (float) Math.toDegrees(Math.atan2(y + 1.62 - center.getY() - 8, distance));
         }
         player.connection.teleport(x, y, z, yaw, pitch);
         // Fixture camera teleports can be acknowledged inside the same local server tick.

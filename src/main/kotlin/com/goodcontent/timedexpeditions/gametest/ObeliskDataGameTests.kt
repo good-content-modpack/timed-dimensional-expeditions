@@ -1,6 +1,11 @@
 package com.goodcontent.timedexpeditions.gametest
 
 import com.goodcontent.timedexpeditions.worldgen.pickCourtPotBlock
+import com.goodcontent.timedexpeditions.worldgen.IslandSuspension
+import net.minecraft.nbt.CompoundTag
+import net.minecraft.world.level.chunk.ChunkStatus
+import net.minecraftforge.event.level.ChunkDataEvent
+import net.minecraftforge.event.level.ChunkEvent
 import com.goodcontent.timedexpeditions.data.ObeliskDataManager
 import com.goodcontent.timedexpeditions.trade.DimensionalFontMapListing
 import com.goodcontent.timedexpeditions.trade.DimensionalFontMapTrades
@@ -128,6 +133,35 @@ class ObeliskDataGameTests {
     @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_data_worldgen", timeoutTicks = 200)
     fun worldgen_definitions_produce_font_altar_sites(helper: GameTestHelper) {
         ObeliskGameTestSupport.worldgenDefinitionsProduceFontAltarSites(helper)
+    }
+
+    @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_island_suspension")
+    fun generated_suspension_round_trips_but_mined_blocks_lose_it(helper: GameTestHelper) {
+        val level = helper.level
+        val pos = helper.absolutePos(BlockPos(1, 24, 1))
+        val hasPhysics = net.minecraftforge.fml.ModList.get().isLoaded("rbp")
+        val chunk = level.getChunkAt(pos)
+        val stone = Blocks.STONE.defaultBlockState()
+        level.setBlock(pos, stone, 2)
+        IslandSuspension.mark(chunk, pos)
+        helper.assertTrue(IslandSuspension.contains(pos), "Expected generated fragment to be suspended")
+        helper.assertTrue(!IslandSuspension.contains(pos.above()), "Suspension must not cover a region")
+        val tag = CompoundTag()
+        IslandSuspension.write(ChunkDataEvent.Save(chunk, level, tag))
+        IslandSuspension.unload(ChunkEvent.Unload(chunk))
+        helper.assertTrue(!IslandSuspension.contains(pos), "Unloaded chunks must leave the physics index")
+        level.removeBlock(pos, false)
+        level.setBlock(pos, stone, 2)
+        IslandSuspension.read(ChunkDataEvent.Load(chunk, tag, ChunkStatus.ChunkType.LEVELCHUNK))
+        IslandSuspension.load(ChunkEvent.Load(chunk, false))
+        helper.assertTrue(IslandSuspension.contains(pos), "Expected chunk NBT to restore suspension")
+        if (hasPhysics) IslandPhysicsProbe.check(helper, pos, true)
+        level.destroyBlock(pos, false)
+        level.setBlock(pos, stone, 2)
+        helper.assertTrue(!IslandSuspension.contains(pos), "Replacing mined material must not restore suspension")
+        if (hasPhysics) IslandPhysicsProbe.check(helper, pos, false)
+        level.removeBlock(pos, false)
+        helper.succeed()
     }
 
     @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_data_structure_piece", timeoutTicks = 500)

@@ -98,6 +98,8 @@ dependencies {
     if ((findProperty('dimensionDrinkIncludeCelestialRuntime') ?: 'false').toString().toBoolean()) {
         runtimeOnly fg.deobf('goodcontent.celestial.local:better-celestial-events:0.1.0')
     }
+    compileOnly fg.deobf('curse.maven:realistic-block-physics-375616:6393411')
+    compileOnly fg.deobf('curse.maven:realistic-physics-1030082:6026115')
     compileOnly fg.deobf(mantleDep)
     compileOnly fg.deobf(tconstructDep)
     compileOnly fg.deobf('goodcontent.local:cross-mod-fixes-and-tweaks:0.1.9')
@@ -269,6 +271,19 @@ tasks.withType(JavaExec).configureEach {
 
 // Prepare once under the shared Forge-cache lock, then launch these exact commands together
 // under that same lease. No concurrent ForgeGradle invocation reads mutable mapped caches.
+tasks.register('prepareLandmarkVisualHarness') {
+    dependsOn 'prepareRunVisualServer', 'prepareRunVisualClient', 'prepareRunVisualServerCompile', 'prepareRunVisualClientCompile'
+    doLast {
+        if (celestialVisualOnly) throw new GradleException('Landmark fixture requires the dimension mods, not the celestial fixture')
+        def launch = ['server': 'runVisualServer', 'client': 'runVisualClient'].collectEntries { label, name ->
+            [(label): CelestialLaunchExport.capture(project, tasks.named(name).get())]
+        }
+        def output = layout.buildDirectory.file('visual/landmarks.json').get().asFile
+        output.parentFile.mkdirs()
+        output.text = groovy.json.JsonOutput.toJson(launch)
+    }
+}
+
 tasks.register('prepareCelestialVisualHarness') {
     dependsOn 'prepareRunVisualServer', 'prepareRunVisualClient', 'prepareRunVisualServerCompile', 'prepareRunVisualClientCompile'
     doLast {

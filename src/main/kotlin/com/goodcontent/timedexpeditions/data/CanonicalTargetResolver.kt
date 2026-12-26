@@ -21,17 +21,16 @@ object CanonicalTargetResolver {
         return ResourceKey.create(Registries.DIMENSION, location)
     }
 
+    // Font travel shares X/Z across dimensions; vanilla portal scaling does not apply.
+    const val DEFAULT_COORDINATE_SCALE = 1.0
+
     fun coordinateScale(definition: ObeliskDefinition): Double {
-        return definition.coordinateScale ?: defaultCoordinateScale(targetId(definition))
+        return definition.coordinateScale ?: DEFAULT_COORDINATE_SCALE
     }
 
     fun coordinateScale(definitionId: String): Double {
         return ObeliskDataManager.getObelisk(definitionId)?.let(::coordinateScale)
-            ?: defaultCoordinateScale(definitionId)
-    }
-
-    fun defaultCoordinateScale(targetId: String): Double {
-        return if (targetId == "minecraft:the_nether") 0.125 else 1.0
+            ?: DEFAULT_COORDINATE_SCALE
     }
 
     fun resourceLocationOrNull(raw: String): ResourceLocation? {

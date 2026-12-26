@@ -3,7 +3,7 @@
   "displayName": "Nether Dimensional Font",
   "instanceTemplateId": "nether",
   "targetDimension": "minecraft:the_nether",
-  "coordinateScale": 0.125,
+  "coordinateScale": 1.0,
   "spawnSearchRadius": 96,
   "runRadius": 384,
   "requiredNamespace": "minecraft",

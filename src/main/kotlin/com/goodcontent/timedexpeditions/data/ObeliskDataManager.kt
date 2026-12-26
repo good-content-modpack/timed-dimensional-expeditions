@@ -126,7 +126,7 @@ object ObeliskDataManager {
             displayName = stringOrNull(definition.displayName) ?: id.replaceFirstChar { it.uppercase() },
             instanceTemplateId = targetDimension,
             targetDimension = targetDimension,
-            coordinateScale = (definition.coordinateScale ?: CanonicalTargetResolver.defaultCoordinateScale(targetDimension)).coerceAtLeast(0.0),
+            coordinateScale = CanonicalTargetResolver.coordinateScale(definition).coerceAtLeast(0.0),
             spawnSearchRadius = definition.spawnSearchRadius?.coerceIn(0, 128) ?: 16,
             runRadius = definition.runRadius?.coerceIn(16, 512) ?: 96,
             maxCharge = definition.maxCharge?.coerceIn(1.0, 1_000_000.0) ?: 15_000.0,

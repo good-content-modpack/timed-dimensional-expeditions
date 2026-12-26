@@ -1,6 +1,7 @@
 package com.goodcontent.timedexpeditions.worldgen
 
 import com.goodcontent.timedexpeditions.worldgen.structure.DimensionalFontSiteGenerator
+import com.goodcontent.timedexpeditions.worldgen.structure.FontLandmark
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import kotlin.test.Test
@@ -12,13 +13,55 @@ import kotlin.test.assertTrue
 class DimensionalFontSiteGeneratorTest {
     @Test
     fun currentLayoutAddsTwoStairRungsOnEveryCardinalApproach() {
-        assertEquals(4, DimensionalFontSiteGenerator.LAYOUT_VERSION)
+        assertEquals(5, DimensionalFontSiteGenerator.LAYOUT_VERSION)
         val center = BlockPos(8, 70, 8)
         Direction.Plane.HORIZONTAL.forEach { direction ->
             assertEquals(
                 listOf(center.relative(direction, 2).above(), center.relative(direction).above(2)),
                 DimensionalFontSiteGenerator.altarApproachStairPositions(center, direction)
             )
+        }
+    }
+
+    @Test
+    fun landmarksLeaveTheAltarOpenAndHaveDistinctProfiles() {
+        assertEquals(setOf("nether", "aether", "bumblezone"), FontLandmark.values().map { it.id }.toSet())
+        for (landmark in FontLandmark.values()) {
+            val plan = landmark.plan
+            assertTrue(plan.keys.all { it.x * it.x + it.z * it.z > 25 })
+            assertTrue(plan.keys.all { it.x in -14..14 && it.z in -14..14 })
+            assertTrue(plan.keys.maxOf { it.x } - plan.keys.minOf { it.x } >= 20)
+        }
+        val islands = FontLandmark.ISLES.plan
+        assertTrue(islands.keys.all { it.y >= 8 }, "Even the lowest island needs an air gap above low trees")
+        assertTrue("aether:pillar_top" in islands.values)
+        assertTrue("aether:golden_oak_leaves" in islands.values)
+        assertTrue(islands.values.all { it.startsWith("aether:") })
+        assertTrue("aether:skyroot_log" in islands.values)
+        val maw = FontLandmark.MAW.plan
+        assertTrue(maw.any { (pos, id) -> pos.y >= 4 && id == "minecraft:magma_block" }, "Visible hot seams must climb the teeth")
+        assertEquals(3, maw.values.count { it == "minecraft:lava" })
+        for (basin in maw.filterValues { it == "minecraft:lava" }.keys) {
+            assertEquals("minecraft:blackstone", maw[basin.below()])
+            Direction.Plane.HORIZONTAL.forEach { assertEquals("minecraft:magma_block", maw[basin.relative(it)]) }
+        }
+        val hive = FontLandmark.COMB.plan
+        assertTrue(hive.keys.maxOf { it.y } >= 16, "The crown should rise above the two lower tiers")
+        assertEquals("the_bumblezone:porous_honeycomb_block", hive[BlockPos(0, 6, -7)])
+        val shell = hive.filterValues { it != "minecraft:air" }.keys
+        val grounded = shell.filterTo(mutableSetOf()) { it.y == 0 }
+        val queue = ArrayDeque(grounded)
+        while (queue.isNotEmpty()) {
+            val pos = queue.removeFirst()
+            for (direction in Direction.values()) {
+                val neighbor = pos.relative(direction)
+                if (neighbor in shell && grounded.add(neighbor)) queue.addLast(neighbor)
+            }
+        }
+        assertEquals(shell.size, grounded.size, "Wax rims must connect by faces all the way to ground")
+        for (z in -11..-7) {
+            for (y in 1..4) assertEquals("minecraft:air", hive[BlockPos(0, y, z)])
+            assertTrue(hive.getValue(BlockPos(0, 0, z)).startsWith("the_bumblezone:"))
         }
     }
 

@@ -39,7 +39,7 @@ class DimensionalFontStructurePiece(
         get() = definitionId
 
     init {
-        require(layoutVersion == DimensionalFontSiteGenerator.LAYOUT_VERSION) {
+        require(layoutVersion in 4..DimensionalFontSiteGenerator.LAYOUT_VERSION) {
             "Unsupported dimensional font layout version $layoutVersion"
         }
     }
@@ -78,7 +78,7 @@ class DimensionalFontStructurePiece(
         // Fonts themselves are a world-generation feature of the Overworld only.
         if (level.level.dimension() != Level.OVERWORLD) return
         val definition = ObeliskDataManager.getObelisk(definitionId) ?: return
-        DimensionalFontSiteGenerator.place(level, box, center, siteSeed, definition, maxCharge)
+        DimensionalFontSiteGenerator.place(level, box, center, siteSeed, definition, maxCharge, layoutVersion)
     }
 
     companion object {

@@ -5,7 +5,10 @@
   "compatibilityLevel": "JAVA_17",
   "refmap": "timed_expeditions.refmap.json",
   "mixins": [
-    "StructureTemplatePoolAccessor"
+    "StructureTemplatePoolAccessor",
+    "SuspendedChunkMixin",
+    "SuspendedLevelChunkMixin",
+    "SuspendedIslandPhysicsMixin"
   ],
   "injectors": {
     "defaultRequire": 1
