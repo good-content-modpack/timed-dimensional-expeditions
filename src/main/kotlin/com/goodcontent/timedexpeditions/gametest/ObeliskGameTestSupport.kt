@@ -812,6 +812,11 @@ object ObeliskGameTestSupport {
             configureActivationTestDimensionDrink(server)
             helper.level.setBlock(obeliskPos.below(), Blocks.OBSIDIAN.defaultBlockState(), 3)
             helper.level.setBlock(obeliskPos, ModBlocks.OBELISK.get().defaultBlockState(), 3)
+            for (height in 1..2) {
+                val landing = obeliskPos.above(height)
+                helper.assertTrue(helper.level.getBlockEntity(landing) == null, "Return landing contains a block entity")
+                helper.level.setBlock(landing, Blocks.AIR.defaultBlockState(), 3)
+            }
 
             val obelisk = helper.level.getBlockEntity(obeliskPos) as? ObeliskBlockEntity
             helper.assertTrue(obelisk != null, "Expected placed obelisk block entity to exist")
@@ -902,7 +907,7 @@ object ObeliskGameTestSupport {
                             }
                         } else useSeal()
                         helper.assertTrue(returnFromSeal() == InteractionResult.CONSUME, "Expected empty-hand seal use to consume interaction")
-                        helper.assertTrue(fontEvents.returns.size == 1, "Expected seal use to return the bound traveler exactly once")
+                        helper.assertTrue(fontEvents.returns.size == 1, "Expected seal use to return the bound traveler exactly once: events=${fontEvents.returns.size}, dimension=${player.level().dimension()}, binding=${RunRegistry.getRun(player.uuid)}, origin=${helper.level.getBlockState(obeliskPos)}, feet=${helper.level.getBlockState(obeliskPos.above())}")
                         helper.assertTrue(returnFromSeal() == InteractionResult.CONSUME, "Expected unassigned seal use to be handled safely")
                         helper.assertTrue(fontEvents.returns.size == 1, "Expected unassigned seal not to invent another return")
                         helper.assertTrue(RunRegistry.get(runId) == null || RunRegistry.finishRun(server, runId),
@@ -1816,6 +1821,13 @@ object ObeliskGameTestSupport {
         val obeliskPos = helper.absolutePos(BlockPos(4, 2, 13))
 
         try {
+            if (closeWhileOffline) {
+                // The bundled End join is free; force a real debit to exercise the rollback path.
+                ObeliskFixtureConfigScope.begin(helper, "obelisk_pending_return")
+                writeDefinitionOverride("test_pending_return_end.json",
+                    requireNotNull(ObeliskDataManager.getObelisk("end")).copy(joinChargeCost = 1.0))
+                reloadData()
+            }
             placeChargedDefinitionObelisk(helper, obeliskPos, "end")
             val obelisk = helper.level.getBlockEntity(obeliskPos) as? ObeliskBlockEntity
             helper.assertTrue(obelisk != null, "Expected multiplayer test obelisk to exist")
@@ -1843,6 +1855,7 @@ object ObeliskGameTestSupport {
                         val original = helper.level.getBlockState(feet)
                         helper.assertTrue(helper.level.getBlockEntity(feet) == null, "Fixture must not replace a block entity at the return landing")
                         val initialCharge = obelisk.getChargeStored()
+                        helper.assertTrue(obelisk.getJoinChargeCost() >= 1.0, "Rollback fixture requires a paid join")
                         val interruption = ArrivalInterruption(playerB.uuid, instance.levelKey) {
                             obelisk.setChargeStoredForDebug(0)
                             helper.level.setBlockAndUpdate(feet, Blocks.STONE.defaultBlockState())
@@ -1854,7 +1867,7 @@ object ObeliskGameTestSupport {
                             helper.assertTrue(rejected?.contains("Your return is saved") == true &&
                                 playerB.serverLevel() === target && saved != null && saved.returnOnlyPlayers == setOf(playerB.uuid) &&
                                 playerB.uuid in saved.pendingPlayers && saved.activePlayers == setOf(playerA.uuid),
-                                "Unpaid arrival with blocked rollback must persist return-only ownership without evicting paid players")
+                                "Unpaid arrival with blocked rollback must persist return-only ownership without evicting paid players: result=$rejected, dimension=${playerB.level().dimension()}, active=${saved?.activePlayers}, pending=${saved?.pendingPlayers}, returnOnly=${saved?.returnOnlyPlayers}")
                         } finally {
                             MinecraftForge.EVENT_BUS.unregister(interruption)
                             helper.level.setBlockAndUpdate(feet, original)
