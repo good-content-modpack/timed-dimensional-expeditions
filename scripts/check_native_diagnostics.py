@@ -27,7 +27,7 @@ LANGUAGES = {'javafmllanguage': 'fec026d9bcb93a85ef7a7cf841ba9221fabb8380',
 # Exact class bytes from the renamed Cross-Mod Fixes 0.1.9 provider. The test suite
 # independently proves the package/handler rename against the previous exact pins.
 TARGETS = {
- 'slimeknights.tconstruct.tables.block.entity.table.PartBuilderBlockEntity': ('tconstruct', 'tconstruct.PartBuilderBlockEntityMixin', 'bcb9b605154ac9e4f988678ece77b8fb9dc46deeb4e4dd6a414aa4f1ab8bd803'),
+ 'slimeknights.tconstruct.tables.block.entity.table.PartBuilderBlockEntity': ('tconstruct', 'tconstruct.PartBuilderBlockEntityMixin', '6c66e0e7bc4fcb403ccb3ca9128bb0bde8729bb019742cf77d9f08cbcb51e5ae'),
  'slimeknights.tconstruct.tables.block.entity.inventory.PartBuilderContainerWrapper': ('tconstruct', 'tconstruct.PartBuilderContainerWrapperMixin', '3b8654ae478f3971e767c19196e1c9cf0382794169f443c63f8d1c8cfd5ff950'),
  'slimeknights.tconstruct.tables.menu.PartBuilderContainerMenu$PatternSlot': ('tconstruct', 'tconstruct.PartBuilderPatternSlotPlacementMixin', '2bbf782982149d2f73927a68b7c1493abb35f3896064d215f2cffa2e22cea12d'),
  'com.ferreusveritas.dynamictrees.compat.season.NormalSeasonManager': ('dynamictrees', 'dynamictrees.NormalSeasonManagerMixin', '17bc355695c7bccd809d848d68a19d9c9b07e0455c3fbe5cb0eb5d31502f1e32'),

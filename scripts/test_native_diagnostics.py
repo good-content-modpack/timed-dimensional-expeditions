@@ -69,7 +69,7 @@ class NativeDiagnosticsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             d.check_hash(b'changed native class', '0' * 64)
 
-    def test_compat_provider_pin_update_is_only_the_reviewed_constant_pool_rename(self):
+    def test_compat_provider_rename_and_required_single_part_builder_injection(self):
         current_classes = {mixin: digest for _, mixin, digest in d.TARGETS.values()}
         self.assertEqual(HISTORICAL_COMPAT_CLASSES.keys(), current_classes.keys())
         with zipfile.ZipFile(d.provider('cross-mod-fixes-and-tweaks', 'cross-mod-fixes-and-tweaks-0.1.9.jar')) as jar:
@@ -79,7 +79,18 @@ class NativeDiagnosticsTest(unittest.TestCase):
                     current_bytes = d.read_entry(jar, path)
                     self.assertEqual(current_classes[mixin], hashlib.sha256(current_bytes).hexdigest())
                     prior_bytes = reverse_compat_rename_for_test(current_bytes)
-                    self.assertEqual(prior_digest, hashlib.sha256(prior_bytes).hexdigest())
+                    if mixin == 'tconstruct.PartBuilderBlockEntityMixin':
+                        # This class also consolidated the optional MCP/SRG handlers into one
+                        # required injection. Neither historical version is accepted at runtime.
+                        self.assertNotIn(current_classes[mixin], (prior_digest,
+                            'bcb9b605154ac9e4f988678ece77b8fb9dc46deeb4e4dd6a414aa4f1ab8bd803'))
+                        self.assertNotIn(b'allowFreehandRecipeDiscoveryInDevelopment', current_bytes)
+                        for target in (b';m_8020_(I)', b';getItem(I)'):
+                            self.assertIn(target, current_bytes)
+                        self.assertEqual('715aa44737cdb4bba39c08adf5089388475cdd62f96e41bcf6b7753ae33ea04e',
+                                         hashlib.sha256(prior_bytes).hexdigest())
+                    else:
+                        self.assertEqual(prior_digest, hashlib.sha256(prior_bytes).hexdigest())
                     with self.assertRaisesRegex(ValueError, 'sha256 mismatch'):
                         d.check_hash(prior_bytes, current_classes[mixin])
 

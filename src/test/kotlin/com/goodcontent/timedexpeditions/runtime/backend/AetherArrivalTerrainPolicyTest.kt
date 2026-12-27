@@ -132,7 +132,7 @@ class AetherArrivalTerrainPolicyTest {
 
     @Test fun rejectedArrivalReturnsBeforeTimeTeleportBindingOrAnchorWrites() {
         val enter = body("override fun enterPlayer(", "override fun returnPlayer(")
-        val reject = enter.indexOf("?: return EnterRunResult.Rejected(\"no safe first Aether")
+        val reject = enter.indexOf("?: return EnterRunResult.Rejected(\"no safe first arrival is available")
         assertTrue(reject >= 0)
         for (operation in listOf("normalizedArrivalTeleportPos", "record.updatedGameTime =",
             "player.teleportTo(", "playerBindings[player.uuid] =")) assertTrue(enter.indexOf(operation) > reject)
@@ -140,9 +140,15 @@ class AetherArrivalTerrainPolicyTest {
     }
 
     @Test fun cachedArrivalAndNonAetherFallbackPrecedeUnchangedAnchorMutation() {
-        val resolve = body("private fun resolveArrival(", "internal fun ensureArrivalAnchor(")
-        assertTrue(resolve.indexOf("record.spawnPos != null") < resolve.indexOf("findAetherFloor("))
-        assertTrue(resolve.contains("record.spawnPos!!.below(2)"))
+        val enter = body("override fun enterPlayer(", "override fun returnPlayer(")
+        assertTrue(enter.contains("val cached = record.spawnPos"))
+        assertTrue(enter.contains("val spawn = if (cached != null)"))
+        val validation = enter.indexOf("if (!validCachedSeal(level, cached)) return EnterRunResult.Rejected")
+        assertTrue(validation >= 0 && enter.indexOf("resolveFirstArrival(") > validation)
+        assertTrue(enter.contains("if (cached != null) spawn else normalizedArrivalTeleportPos"))
+        val resolve = body("private fun resolveFirstArrival(", "internal fun ensureArrivalAnchor(")
+        assertTrue(resolve.contains("record.backendLevelKey.location().toString(), false"))
+        assertTrue(resolve.contains("val spawn = resolvedFloor.above(2).immutable()"))
         val aether = resolve.substringAfter("if (AetherArrivalTerrainPolicy.requiresFirstArrivalCensus(")
             .substringBefore("} else {")
         assertTrue(aether.contains("findAetherFloor(level, desired.x, desired.z, config.spawnSearchRadius) ?: return null"))
@@ -185,10 +191,12 @@ class AetherArrivalTerrainPolicyTest {
         assertFalse(search.contains("ensureArrivalAnchor"))
     }
 
-    @Test fun onlyUnarrivedAetherSkipsNativeMobCleanup() {
+    @Test fun destructionNeverTouchesAmbientMobsEvenOutsideUnarrivedAether() {
         val destroy = body("override fun destroyRun(", "override fun tick(")
-        assertTrue(destroy.contains("if (!AetherArrivalTerrainPolicy.requiresFirstArrivalCensus("))
-        assertTrue(destroy.contains("record.backendLevelKey.location().toString(), record.spawnPos != null"))
-        assertTrue(destroy.indexOf("requiresFirstArrivalCensus") < destroy.indexOf("despawnRunMobs"))
+        assertTrue(destroy.contains("if (!record.retire(handle, gameTime(server))) return"))
+        assertTrue(destroy.contains("entered == EnteredSite(record.siteId, handle.runId)"))
+        assertFalse(source.contains("despawnRunMobs"))
+        for (operation in listOf("getLevel(", "getEntities", ".discard(", ".kill("))
+            assertFalse(destroy.contains(operation))
     }
 }
