@@ -44,7 +44,8 @@ data class PreparedSiteHandle(
     val templateId: String,
     val backendLevelKey: ResourceKey<Level>,
     val siteCenter: BlockPos,
-    val siteBounds: SiteBounds
+    val siteBounds: SiteBounds,
+    val reservationId: UUID
 )
 
 data class ActiveSiteHandle(
@@ -53,7 +54,8 @@ data class ActiveSiteHandle(
     val templateId: String,
     val backendLevelKey: ResourceKey<Level>,
     val siteCenter: BlockPos,
-    val siteBounds: SiteBounds
+    val siteBounds: SiteBounds,
+    val spawnPos: BlockPos?
 )
 
 data class SiteBounds(

@@ -10,7 +10,9 @@ import com.goodcontent.timedexpeditions.data.ObeliskDataManager
 import com.goodcontent.timedexpeditions.trade.DimensionalFontMapListing
 import com.goodcontent.timedexpeditions.trade.DimensionalFontMapTrades
 import com.goodcontent.timedexpeditions.trade.FontLocationSavedData
+import com.goodcontent.timedexpeditions.content.ChargeStat
 import com.goodcontent.timedexpeditions.content.ObeliskBlockEntity
+import com.goodcontent.timedexpeditions.content.ObeliskModifier
 import com.goodcontent.timedexpeditions.content.ObeliskBlock
 import com.goodcontent.timedexpeditions.registry.ModBlocks
 import com.goodcontent.timedexpeditions.runtime.backend.CanonicalDimensionBackend
@@ -18,9 +20,12 @@ import net.minecraft.core.BlockPos
 import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.gametest.framework.GameTest
 import net.minecraft.gametest.framework.GameTestHelper
+import net.minecraft.world.entity.item.ItemEntity
+import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.level.levelgen.Heightmap
+import net.minecraft.world.phys.AABB
 import net.minecraftforge.gametest.PrefixGameTestTemplate
 import java.nio.file.FileSystems
 import java.nio.file.Files
@@ -28,6 +33,82 @@ import java.nio.file.Path
 
 @PrefixGameTestTemplate(false)
 class ObeliskDataGameTests {
+    @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_data", timeoutTicks = 200)
+    fun font_break_conserves_internal_stacks_after_waterlogging(helper: GameTestHelper) {
+        val level = helper.level
+        listOf(ModBlocks.OBELISK.get(), ModBlocks.RETURN_FONT.get()).forEachIndexed { index, block ->
+            val pos = helper.absolutePos(BlockPos(2 + index * 4, 2, 2))
+            val bounds = AABB(pos).inflate(1.0)
+            val prior = level.getEntitiesOfClass(ItemEntity::class.java, bounds).mapTo(hashSetOf()) { it.uuid }
+            fun newDrops() = level.getEntitiesOfClass(ItemEntity::class.java, bounds) { it.uuid !in prior }
+            val dry = block.defaultBlockState()
+            level.setBlockAndUpdate(pos, dry)
+            val obelisk = level.getBlockEntity(pos) as ObeliskBlockEntity
+            val reserve = ItemStack(Items.AMETHYST_SHARD, 5).apply { orCreateTag.putString("fixture", "font_inventory") }
+            val inventory = obelisk.getInternalItemHandler()
+            inventory.setStackInSlot(0, reserve.copy())
+            level.setBlockAndUpdate(pos, dry.setValue(ObeliskBlock.WATERLOGGED, true))
+            helper.assertTrue(level.getBlockEntity(pos) === obelisk && ItemStack.matches(inventory.getStackInSlot(0), reserve),
+                "Waterlogging must retain the existing Font inventory")
+            helper.assertTrue(newDrops().isEmpty(), "A state-only update must not spill contents")
+            helper.assertTrue(level.destroyBlock(pos, true), "Expected the Font to break in its fixture")
+            val drops = newDrops()
+            try {
+                val stored = drops.filter { ItemStack.isSameItemSameTags(it.item, reserve) }
+                helper.assertTrue(stored.sumOf { it.item.count } == reserve.count && inventory.getStackInSlot(0).isEmpty,
+                    "Breaking either Font must spill exactly its original tagged inventory and clear the handler")
+            } finally {
+                drops.forEach { it.discard() }
+                level.removeBlock(pos, false)
+            }
+        }
+        helper.succeed()
+    }
+
+    @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_data", timeoutTicks = 200)
+    fun font_load_uses_saved_modifiers_before_clamping_charge(helper: GameTestHelper) {
+        val pos = helper.absolutePos(BlockPos(2, 2, 2))
+        val state = ModBlocks.OBELISK.get().defaultBlockState()
+        fun data(bonus: Int) = CompoundTag().apply {
+            putInt("modifier_count", 1)
+            put("modifier_0", CompoundTag().also(ObeliskModifier(ChargeStat.MAX_CHARGE, bonus)::save))
+        }
+        val source = ObeliskBlockEntity(pos, state).apply {
+            load(data(50))
+            fillToCapacity()
+        }
+        val persisted = source.saveWithoutMetadata()
+        val receiver = ObeliskBlockEntity(pos, state).apply { load(data(0)) }
+        helper.assertTrue(receiver.chargeStored < source.chargeStored, "Fixture must begin with a strictly lower capacity")
+        receiver.load(persisted)
+        helper.assertTrue(receiver.chargeStored == source.chargeStored && receiver.getChargePercent() == 1.0,
+            "The saved bonus and full charge must survive reload into a differently rolled Font")
+        receiver.load(data(50))
+        helper.assertTrue(receiver.chargeStored == source.chargeStored, "Missing charge must default to the saved capacity")
+        helper.succeed()
+    }
+
+    @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_data", timeoutTicks = 200)
+    fun natural_fonts_do_not_catch_up_passive_charge(helper: GameTestHelper) {
+        val pos = helper.absolutePos(BlockPos(2, 2, 2))
+        val state = ModBlocks.OBELISK.get().defaultBlockState()
+        val natural = ObeliskBlockEntity(pos, state).apply {
+            initializeGeneratedFont("end", 15_000.0)
+            setChargeStoredForDebug(0)
+        }
+        val playerFont = ObeliskBlockEntity(pos, state).apply {
+            setTargetTemplate("end")
+            setChargeStoredForDebug(0)
+        }
+        for (font in listOf(natural, playerFont)) {
+            font.advancePassiveRegeneration(10L)
+            font.advancePassiveRegeneration(410L)
+        }
+        helper.assertTrue(natural.chargeStored == 0.0 && playerFont.chargeStored > 0.0,
+            "Passive catch-up must not refill spent natural Fonts, but must still refill a player Font")
+        helper.succeed()
+    }
+
     @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_data", timeoutTicks = 200)
     fun submerged_return_font_preserves_water_and_builds_four_bubble_columns(helper: GameTestHelper) {
         val origin = helper.absolutePos(BlockPos(8, 3, 8))
@@ -120,18 +201,21 @@ class ObeliskDataGameTests {
         helper.succeed()
     }
 
-    @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_data", timeoutTicks = 400)
+    @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "font_shared_rewards", timeoutTicks = 400)
     fun reward_tables_follow_definition_with_shared_target_dimension(helper: GameTestHelper) {
+        ObeliskFixtureConfigScope.begin(helper, "font_shared_rewards")
         ObeliskGameTestSupport.rewardTablesFollowDefinitionWithSharedTemplate(helper)
     }
 
-    @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_data", timeoutTicks = 200)
+    @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "font_reload", timeoutTicks = 200)
     fun reload_command_refreshes_definition_data(helper: GameTestHelper) {
+        ObeliskFixtureConfigScope.begin(helper, "font_reload")
         ObeliskGameTestSupport.reloadCommandRefreshesDefinitionData(helper)
     }
 
     @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_data_worldgen", timeoutTicks = 200)
     fun worldgen_definitions_produce_font_altar_sites(helper: GameTestHelper) {
+        ObeliskFixtureConfigScope.begin(helper, "obelisk_data_worldgen")
         ObeliskGameTestSupport.worldgenDefinitionsProduceFontAltarSites(helper)
     }
 
@@ -166,11 +250,13 @@ class ObeliskDataGameTests {
 
     @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_data_structure_piece", timeoutTicks = 500)
     fun structure_piece_worldgen_produces_complete_font_altar_sites(helper: GameTestHelper) {
+        ObeliskFixtureConfigScope.begin(helper, "obelisk_data_structure_piece")
         ObeliskGameTestSupport.structurePieceWorldgenProducesCompleteFontAltarSites(helper)
     }
 
     @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_data_literal_font", timeoutTicks = 300)
     fun structure_piece_worldgen_places_literal_dimensional_font(helper: GameTestHelper) {
+        ObeliskFixtureConfigScope.begin(helper, "obelisk_data_literal_font")
         ObeliskGameTestSupport.structurePieceWorldgenPlacesLiteralDimensionalFont(helper)
     }
 
@@ -179,18 +265,21 @@ class ObeliskDataGameTests {
         ObeliskGameTestSupport.generatedOverworldChunksProduceCultivationCenters(helper)
     }
 
-    @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_data", timeoutTicks = 200)
+    @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "font_underwater", timeoutTicks = 200)
     fun underwater_worldgen_does_not_place_fonts(helper: GameTestHelper) {
+        ObeliskFixtureConfigScope.begin(helper, "font_underwater")
         ObeliskGameTestSupport.underwaterWorldgenDoesNotPlaceFonts(helper)
     }
 
-    @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_data", timeoutTicks = 200)
+    @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "font_missing_namespace", timeoutTicks = 200)
     fun reload_skips_definitions_with_missing_required_namespace(helper: GameTestHelper) {
+        ObeliskFixtureConfigScope.begin(helper, "font_missing_namespace")
         ObeliskGameTestSupport.reloadSkipsDefinitionsWithMissingRequiredNamespace(helper)
     }
 
-    @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_data", timeoutTicks = 200)
+    @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "font_missing_template", timeoutTicks = 200)
     fun reload_keeps_definitions_and_defers_target_validation(helper: GameTestHelper) {
+        ObeliskFixtureConfigScope.begin(helper, "font_missing_template")
         ObeliskGameTestSupport.reloadSkipsDefinitionsWithMissingInstanceTemplate(helper)
     }
 

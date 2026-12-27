@@ -2,6 +2,7 @@ package com.goodcontent.timedexpeditions.runtime.player
 
 import com.mojang.logging.LogUtils
 import net.minecraft.core.BlockPos
+import net.minecraft.core.Direction
 import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.core.registries.Registries
 import net.minecraft.core.particles.DustParticleOptions
@@ -11,6 +12,8 @@ import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.tags.TagKey
+import net.minecraft.tags.BlockTags
+import net.minecraft.tags.FluidTags
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.Mob
@@ -18,6 +21,8 @@ import net.minecraft.world.entity.OwnableEntity
 import net.minecraft.world.entity.TamableAnimal
 import net.minecraft.world.entity.boss.enderdragon.EnderDragon
 import net.minecraft.world.entity.boss.wither.WitherBoss
+import net.minecraft.world.entity.animal.WaterAnimal
+import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
 import net.minecraftforge.event.TickEvent
@@ -28,9 +33,6 @@ import net.minecraftforge.event.entity.living.LivingEvent
 import net.minecraftforge.eventbus.api.SubscribeEvent
 import org.joml.Vector3f
 import java.util.UUID
-import kotlin.math.cos
-import kotlin.math.sin
-import kotlin.math.sqrt
 
 /** Font-only travel for marked companions and all owned Bumblezone Beehemoths. */
 object FontCompanions {
@@ -207,19 +209,19 @@ object FontCompanions {
         val tag = CompoundTag()
         entity.saveWithoutId(tag)
         copy.load(tag)
-        val space = (0 until 32).firstOrNull { attempt ->
-            val angle = (index + attempt) * 2.399963229728653
-            val radius = 3.0 + sqrt((index + attempt).toDouble()) * 1.5
-            val x = around.x + 0.5 + cos(angle) * radius
-            val z = around.z + 0.5 + sin(angle) * radius
-            val y = around.y + 1.0 + (attempt % 4)
-            copy.moveTo(x, y, z, entity.yRot, entity.xRot)
-            target.noCollision(copy)
-        }
-        if (space == null) return false
-        inFlight += entity.uuid
+        val landing = CompanionLanding.find(around, index) { feet ->
+            val point = Vec3.atBottomCenterOf(feet)
+            copy.moveTo(point.x, point.y, point.z, entity.yRot, entity.xRot)
+            safeLanding(copy, target)
+        } ?: return false
+        val destination = Vec3.atBottomCenterOf(landing)
+        if (!inFlight.add(entity.uuid)) return false
         try {
+            copy.setDeltaMovement(Vec3.ZERO)
+            copy.fallDistance = 0f
             if (!target.addFreshEntity(copy)) return false
+            if (!copy.isAlive || copy.level() !== target || copy.position().distanceToSqr(destination) > 0.001 ||
+                !safeLanding(copy, target) || !entity.isAlive || entity.level() !== source) return false
             entity.discard()
             val record = data.get(entity.uuid) ?: return true
             data.put(record.copy(dimension = target.dimension(), pos = copy.blockPosition().immutable(),
@@ -229,8 +231,39 @@ object FontCompanions {
             logger.error("Could not transport Font companion {}", entity.uuid, failure)
             return false
         } finally {
-            inFlight -= entity.uuid
+            try {
+                // A native insertion hook may have moved the copy or rejected its landing.
+                // Retire it only if the original still exists so failure cannot lose both.
+                if (!entity.isRemoved && copy.isAddedToWorld && !copy.isRemoved) copy.discard()
+            } finally {
+                inFlight -= entity.uuid
+            }
         }
+    }
+
+    private fun safeLanding(mob: Mob, level: ServerLevel): Boolean {
+        val box = mob.boundingBox
+        val border = level.worldBorder
+        if (box.minX < border.minX || box.maxX > border.maxX || box.minZ < border.minZ || box.maxZ > border.maxZ) return false
+        return CompanionLanding.fits(box, mob is WaterAnimal) { pos ->
+            if (!level.isInWorldBounds(pos) || level.chunkSource.getChunkNow(pos.x shr 4, pos.z shr 4) == null) {
+                return@fits CompanionLanding.Cell.UNSAFE
+            }
+            val state = level.getBlockState(pos)
+            if (state.`is`(BlockTags.FIRE) || state.`is`(Blocks.MAGMA_BLOCK) || state.`is`(BlockTags.CAMPFIRES) ||
+                state.`is`(Blocks.POWDER_SNOW) || state.`is`(Blocks.CACTUS) || state.`is`(Blocks.SWEET_BERRY_BUSH) ||
+                state.`is`(Blocks.WITHER_ROSE) || state.`is`(Blocks.POINTED_DRIPSTONE) ||
+                state.`is`(Blocks.NETHER_PORTAL) || state.`is`(Blocks.END_PORTAL) || state.`is`(Blocks.END_GATEWAY)) {
+                return@fits CompanionLanding.Cell.UNSAFE
+            }
+            val fluid = state.fluidState
+            when {
+                fluid.`is`(FluidTags.WATER) && fluid.isSource -> CompanionLanding.Cell.SOURCE_WATER
+                !fluid.isEmpty -> CompanionLanding.Cell.UNSAFE
+                state.isFaceSturdy(level, pos, Direction.UP) -> CompanionLanding.Cell.SUPPORT
+                else -> CompanionLanding.Cell.DRY
+            }
+        } && level.noCollision(mob)
     }
 
     private fun isBeehemoth(entity: Entity): Boolean = BuiltInRegistries.ENTITY_TYPE.getKey(entity.type) == beehemothId

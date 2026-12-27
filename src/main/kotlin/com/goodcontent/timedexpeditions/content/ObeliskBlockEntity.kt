@@ -18,6 +18,7 @@ import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.sounds.SoundEvents
 import net.minecraft.sounds.SoundSource
+import net.minecraft.world.Containers
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.level.Level
 import net.minecraft.world.level.block.Block
@@ -414,7 +415,7 @@ class ObeliskBlockEntity(
     }
 
     internal fun advancePassiveRegeneration(gameTime: Long): Double {
-        if (blockState.`is`(ModBlocks.RETURN_FONT.get())) return 0.0
+        if (isNaturallyGenerated || blockState.`is`(ModBlocks.RETURN_FONT.get())) return 0.0
         val previousGameTime = lastPassiveRegenGameTime
         lastPassiveRegenGameTime = gameTime
         if (previousGameTime == null || gameTime <= previousGameTime) {
@@ -494,6 +495,23 @@ class ObeliskBlockEntity(
     }
 
     fun getInternalItemHandler(): ItemStackHandler = itemHandler
+
+    internal fun dropStoredItems(level: ServerLevel) {
+        // Detach every stack before spawning entities; removal/neighbor callbacks cannot
+        // extract a stack that is also being dropped as an entity.
+        val stored = buildList {
+            for (slot in 0 until itemHandler.slots) {
+                val stack = itemHandler.getStackInSlot(slot)
+                if (!stack.isEmpty) {
+                    itemHandler.setStackInSlot(slot, ItemStack.EMPTY)
+                    add(stack)
+                }
+            }
+        }
+        for (stack in stored) {
+            Containers.dropItemStack(level, blockPos.x.toDouble(), blockPos.y.toDouble(), blockPos.z.toDouble(), stack)
+        }
+    }
 
     fun shouldShowBeam(): Boolean = beamVisible && (isOpenWaysAvailable() || isRunActive() || chargeStoredInternal >= getModifiedMaxStorage())
 
@@ -593,10 +611,12 @@ class ObeliskBlockEntity(
         } else {
             null
         }
+        modifiers = ObeliskModifier.loadSaved(tag).ifEmpty { ObeliskModifier.generateModifiers() }
+        val capacity = getModifiedMaxStorage()
         chargeStoredInternal = if (tag.contains("charge_stored", Tag.TAG_INT.toInt())) {
-            tag.getInt("charge_stored").coerceIn(0, getModifiedMaxStorage())
+            tag.getInt("charge_stored").coerceIn(0, capacity)
         } else {
-            getModifiedMaxStorage()
+            capacity
         }
         fractionalRegenCarry = if (tag.contains("fractional_regen_carry", Tag.TAG_DOUBLE.toInt())) {
             tag.getDouble("fractional_regen_carry").coerceIn(0.0, 0.999_999)
@@ -620,17 +640,6 @@ class ObeliskBlockEntity(
         beamColorGreen = if (tag.contains("beam_color_green")) tag.getInt("beam_color_green") else Random.nextInt(256)
         beamColorBlue = if (tag.contains("beam_color_blue")) tag.getInt("beam_color_blue") else Random.nextInt(256)
         if (tag.contains("inventory")) itemHandler.deserializeNBT(tag.getCompound("inventory"))
-        modifiers = if (tag.contains("modifier_count")) {
-            buildList {
-                repeat(tag.getInt("modifier_count")) { index ->
-                    if (tag.contains("modifier_$index")) {
-                        runCatching { ObeliskModifier.load(tag.getCompound("modifier_$index")) }.getOrNull()?.let(::add)
-                    }
-                }
-            }.ifEmpty { ObeliskModifier.generateModifiers() }
-        } else {
-            ObeliskModifier.generateModifiers()
-        }
     }
 
     override fun getUpdateTag(): CompoundTag = super.getUpdateTag().also(::saveAdditional)

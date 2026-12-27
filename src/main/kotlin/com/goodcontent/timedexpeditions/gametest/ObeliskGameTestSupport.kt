@@ -9,6 +9,7 @@ import com.goodcontent.timedexpeditions.api.ObeliskApi
 import com.goodcontent.timedexpeditions.api.RunBeginResult
 import com.goodcontent.timedexpeditions.api.event.FontAggregateReturnEvent
 import com.goodcontent.timedexpeditions.api.event.FontEnterEvent
+import com.goodcontent.timedexpeditions.content.ObeliskBlock
 import com.goodcontent.timedexpeditions.content.ObeliskBlockEntity
 import com.goodcontent.timedexpeditions.data.CanonicalTargetResolver
 import com.goodcontent.timedexpeditions.data.CultivationPaletteDefinition
@@ -69,7 +70,6 @@ import net.minecraftforge.event.entity.living.LivingDeathEvent
 import net.minecraftforge.event.entity.player.PlayerEvent
 import net.minecraftforge.eventbus.api.SubscribeEvent
 import net.minecraftforge.fml.ModList
-import java.nio.file.Files
 import java.nio.file.Path
 import java.net.SocketAddress
 import java.util.Collections
@@ -119,6 +119,13 @@ private class FontEventRecorder(private val playerId: UUID) {
     @SubscribeEvent
     fun onReturn(event: FontAggregateReturnEvent) {
         if (event.player.uuid == playerId) returns += event
+    }
+}
+
+private class ArrivalInterruption(private val playerId: UUID, private val target: ResourceKey<Level>, private val interrupt: () -> Unit) {
+    @SubscribeEvent
+    fun onArrival(event: net.minecraftforge.event.entity.player.PlayerEvent.PlayerChangedDimensionEvent) {
+        if (event.entity.uuid == playerId && event.to == target) interrupt()
     }
 }
 
@@ -308,6 +315,7 @@ object ObeliskGameTestSupport {
     }
 
     fun openWaysEconomy(helper: GameTestHelper, existing: Boolean) {
+        ObeliskFixtureConfigScope.begin(helper, if (existing) "celestial_existing" else "celestial_new")
         val server = helper.level.server
         helper.assertTrue(net.minecraftforge.fml.ModList.get().isLoaded("better_celestial_events"), "Celestial supplement requires the real provider")
         val first = connectHeadlessPlayer(helper)
@@ -318,7 +326,7 @@ object ObeliskGameTestSupport {
         fun command(text: String) = server.commands.performPrefixedCommand(server.createCommandSourceStack().withPermission(4), text)
         fun cleanup() {
             command("celestial end")
-            Files.deleteIfExists(ObeliskDataManager.definitionsPath().resolve("test_celestial_end.json"))
+            ObeliskFixtureConfigScope.restoreWrites()
             reloadData()
             runId?.let { RunRegistry.finishRun(server, it) }
             (helper.level.getBlockEntity(pourPos) as? ObeliskBlockEntity)?.setActiveRun(null)
@@ -791,7 +799,8 @@ object ObeliskGameTestSupport {
         }
     }
 
-    fun chargedObeliskActivatesRunAndReturnsPlayer(helper: GameTestHelper) {
+    fun chargedObeliskActivatesRunAndReturnsPlayer(helper: GameTestHelper, simulateHarnessInput: Boolean = false) {
+        ObeliskFixtureConfigScope.begin(helper, if (simulateHarnessInput) "obelisk_commands_harness" else "obelisk_activation_player")
         val server = helper.level.server
         val client = connectHeadlessPlayer(helper)
         val player = client.player
@@ -819,17 +828,19 @@ object ObeliskGameTestSupport {
                 helper.assertTrue(obelisk.activeRunId == null && obelisk.chargeStored == chargeBefore,
                     "Expected held-item rejection not to create a run or debit charge")
                 helper.assertTrue(player.mainHandItem.count == 2, "Expected held item not to be consumed")
-                player.setItemInHand(InteractionHand.MAIN_HAND, net.minecraft.world.item.ItemStack.EMPTY)
+                val held = ItemStack(Items.STICK, 2).apply { orCreateTag.putString("fixture", "reserved_hand") }
+                player.setItemInHand(InteractionHand.MAIN_HAND, if (simulateHarnessInput) held.copy() else ItemStack.EMPTY)
                 // Crouching is allowed at the origin Font, unlike the return seal.
                 player.setShiftKeyDown(true)
-                val activationResult = ModBlocks.OBELISK.get().use(
-                    helper.level.getBlockState(obeliskPos),
-                    helper.level,
-                    obeliskPos,
-                    player,
-                    InteractionHand.MAIN_HAND,
-                    BlockHitResult(Vec3.atCenterOf(obeliskPos), Direction.UP, obeliskPos, false)
-                )
+                val block = ModBlocks.OBELISK.get() as ObeliskBlock
+                val activationResult = if (simulateHarnessInput) {
+                    block.useAsEmptyHand(helper.level, obeliskPos, player, InteractionHand.MAIN_HAND).also {
+                        helper.assertTrue(ItemStack.matches(player.mainHandItem, held) && player.isShiftKeyDown,
+                            "Simulated activation must not change the player's tagged held stack or crouch input")
+                    }
+                } else {
+                    block.use(helper.level.getBlockState(obeliskPos), helper.level, obeliskPos, player, InteractionHand.MAIN_HAND, hit)
+                }
                 helper.assertTrue(
                     activationResult == InteractionResult.CONSUME || activationResult == InteractionResult.SUCCESS,
                     "Expected charged obelisk activation to consume the interaction"
@@ -882,10 +893,17 @@ object ObeliskGameTestSupport {
                         player.setShiftKeyDown(true)
                         helper.assertTrue(useSeal() == InteractionResult.PASS, "Expected crouched return seal to pass through")
                         helper.assertTrue(fontEvents.returns.isEmpty(), "Expected denied seal uses not to return the traveler")
-                        player.setShiftKeyDown(false)
-                        helper.assertTrue(useSeal() == InteractionResult.CONSUME, "Expected empty-hand seal use to consume interaction")
+                        if (simulateHarnessInput) player.setItemInHand(InteractionHand.MAIN_HAND, held.copy())
+                        else player.setShiftKeyDown(false)
+                        fun returnFromSeal(): InteractionResult = if (simulateHarnessInput) {
+                            (seal as ObeliskBlock).useAsEmptyHand(returnLevel, returnPos, player, InteractionHand.MAIN_HAND).also {
+                                helper.assertTrue(ItemStack.matches(player.mainHandItem, held) && player.isShiftKeyDown,
+                                    "Both successful and unassigned simulated returns must preserve held NBT and crouch input")
+                            }
+                        } else useSeal()
+                        helper.assertTrue(returnFromSeal() == InteractionResult.CONSUME, "Expected empty-hand seal use to consume interaction")
                         helper.assertTrue(fontEvents.returns.size == 1, "Expected seal use to return the bound traveler exactly once")
-                        helper.assertTrue(useSeal() == InteractionResult.CONSUME, "Expected unassigned seal use to be handled safely")
+                        helper.assertTrue(returnFromSeal() == InteractionResult.CONSUME, "Expected unassigned seal use to be handled safely")
                         helper.assertTrue(fontEvents.returns.size == 1, "Expected unassigned seal not to invent another return")
                         helper.assertTrue(RunRegistry.get(runId) == null || RunRegistry.finishRun(server, runId),
                             "Expected return seal to close the last traveler's run or allow cleanup")
@@ -913,6 +931,7 @@ object ObeliskGameTestSupport {
     }
 
     fun fontRequiresVisibleChargeToStartRun(helper: GameTestHelper) {
+        ObeliskFixtureConfigScope.begin(helper, "obelisk_activation_minimum_charge")
         val server = helper.level.server
         val client = connectHeadlessPlayer(helper)
         val player = client.player
@@ -972,6 +991,7 @@ object ObeliskGameTestSupport {
     }
 
     fun relocatedSpawnRetargetsTravelWarmup(helper: GameTestHelper) {
+        ObeliskFixtureConfigScope.begin(helper, "obelisk_activation_relocated")
         val server = helper.level.server
         configureActivationTestDimensionDrink(server)
         waitForPreparedTemplate(helper, "end") {
@@ -1223,6 +1243,7 @@ object ObeliskGameTestSupport {
     }
 
     fun worldgenDefinitionsProduceFontAltarSites(helper: GameTestHelper) {
+        DisposableFontTerrainFixture.requireOwned(helper.level.server)
         deleteTestConfigs()
         val moddedTemplateId = "custom_island"
         val moddedTargetDimension = "example:custom_island"
@@ -1331,6 +1352,7 @@ object ObeliskGameTestSupport {
     }
 
     fun structurePieceWorldgenProducesCompleteFontAltarSites(helper: GameTestHelper) {
+        DisposableFontTerrainFixture.requireOwned(helper.level.server)
         deleteTestConfigs()
         val definition = ObeliskDefinition(
             id = "test_structure_piece_visual_definition",
@@ -1467,6 +1489,7 @@ object ObeliskGameTestSupport {
     }
 
     fun structurePieceWorldgenPlacesLiteralDimensionalFont(helper: GameTestHelper) {
+        DisposableFontTerrainFixture.requireOwned(helper.level.server)
         deleteTestConfigs()
         val definition = ObeliskDefinition(
             id = "test_literal_worldgen_font",
@@ -1538,6 +1561,7 @@ object ObeliskGameTestSupport {
     }
 
     fun generatedOverworldChunksProduceCultivationCenters(helper: GameTestHelper) {
+        DisposableFontTerrainFixture.requireOwned(helper.level.server)
         deleteTestConfigs()
         reloadData()
 
@@ -1629,6 +1653,7 @@ object ObeliskGameTestSupport {
     }
 
     fun underwaterWorldgenDoesNotPlaceFonts(helper: GameTestHelper) {
+        DisposableFontTerrainFixture.requireOwned(helper.level.server)
         withSerializedTestDataMutation {
             deleteTestConfigs()
             val definition = ObeliskDefinition(
@@ -1749,6 +1774,7 @@ object ObeliskGameTestSupport {
     }
 
     fun instanceTemplateIdSelectsRuntimeInstanceTemplate(helper: GameTestHelper) {
+        ObeliskFixtureConfigScope.begin(helper, "obelisk_template")
         deleteTestConfigs()
         deleteTestInstanceTemplates()
         val server = helper.level.server
@@ -1780,7 +1806,7 @@ object ObeliskGameTestSupport {
         helper.succeed()
     }
 
-    fun secondPlayerJoinsExistingRunAndBothReturn(helper: GameTestHelper) {
+    fun secondPlayerJoinsExistingRunAndBothReturn(helper: GameTestHelper, closeWhileOffline: Boolean = false) {
         val server = helper.level.server
         val clientA = connectHeadlessPlayer(helper)
         val clientB = connectHeadlessPlayer(helper)
@@ -1811,8 +1837,48 @@ object ObeliskGameTestSupport {
                     val activeRunId = requireNotNull((helper.level.getBlockEntity(obeliskPos) as? ObeliskBlockEntity)?.activeRunId)
                     val activeRun = requireNotNull(RunRegistry.get(activeRunId))
                     val instance = requireNotNull(InstanceManager.getInstance(activeRun.instanceId))
-                    val joinMessage = RunRegistry.activateObelisk(playerB, obelisk, obeliskPos)
-                    helper.assertTrue(joinMessage?.startsWith("Drinking from ") == true, "Expected second player to join the existing run")
+                    val target = playerA.serverLevel()
+                    if (closeWhileOffline) {
+                        val feet = obeliskPos.above()
+                        val original = helper.level.getBlockState(feet)
+                        helper.assertTrue(helper.level.getBlockEntity(feet) == null, "Fixture must not replace a block entity at the return landing")
+                        val initialCharge = obelisk.getChargeStored()
+                        val interruption = ArrivalInterruption(playerB.uuid, instance.levelKey) {
+                            obelisk.setChargeStoredForDebug(0)
+                            helper.level.setBlockAndUpdate(feet, Blocks.STONE.defaultBlockState())
+                        }
+                        MinecraftForge.EVENT_BUS.register(interruption)
+                        try {
+                            val rejected = RunRegistry.activateObelisk(playerB, obelisk, obeliskPos)
+                            val saved = RunSavedData.get(server).get(activeRunId)
+                            helper.assertTrue(rejected?.contains("Your return is saved") == true &&
+                                playerB.serverLevel() === target && saved != null && saved.returnOnlyPlayers == setOf(playerB.uuid) &&
+                                playerB.uuid in saved.pendingPlayers && saved.activePlayers == setOf(playerA.uuid),
+                                "Unpaid arrival with blocked rollback must persist return-only ownership without evicting paid players")
+                        } finally {
+                            MinecraftForge.EVENT_BUS.unregister(interruption)
+                            helper.level.setBlockAndUpdate(feet, original)
+                            obelisk.setChargeStoredForDebug(initialCharge)
+                        }
+                        helper.assertTrue(RunRegistry.returnPlayer(playerB) && RunRegistry.getRun(playerB.uuid) == null,
+                            "Unpaid traveler must be able to return once the landing is clear")
+                    }
+                    val fixtureChest = requireNotNull(activeRun.spawnPos).below(2).east()
+                    val prior = target.getBlockState(fixtureChest)
+                    helper.assertTrue(target.getBlockEntity(fixtureChest) == null, "Fixture must not replace an existing block entity")
+                    target.setBlockAndUpdate(fixtureChest, Blocks.CHEST.defaultBlockState())
+                    val chest = target.getBlockEntity(fixtureChest) as net.minecraft.world.level.block.entity.ChestBlockEntity
+                    val protected = ItemStack(Items.DIAMOND, 3).apply { orCreateTag.putString("fixture", "cached_arrival") }
+                    chest.setItem(0, protected.copy())
+                    try {
+                        val joinMessage = RunRegistry.activateObelisk(playerB, obelisk, obeliskPos)
+                        helper.assertTrue(joinMessage?.startsWith("Drinking from ") == true, "Expected second player to join the existing run")
+                        helper.assertTrue(target.getBlockEntity(fixtureChest) === chest && ItemStack.matches(chest.getItem(0), protected),
+                            "Joining a cached site must not rebuild its floor or rewrite a stored item")
+                    } finally {
+                        if (target.getBlockEntity(fixtureChest) === chest) chest.clearContent()
+                        target.setBlockAndUpdate(fixtureChest, prior)
+                    }
 
                     waitUntil(helper, 240, "Expected both players to share the same canonical target site", condition = {
                         clientA.pump(server)
@@ -1821,7 +1887,44 @@ object ObeliskGameTestSupport {
                         run?.activePlayers?.containsAll(listOf(playerA.uuid, playerB.uuid)) == true &&
                             playerA.serverLevel().dimension() == instance.levelKey &&
                             playerB.serverLevel().dimension() == instance.levelKey
-                    }, onSuccess = {
+                    }, onSuccess = sharedArrived@{
+                        if (closeWhileOffline) {
+                            clientB.close(server)
+                            waitUntil(helper, 120, "Expected second traveler to log out", condition = {
+                                clientA.pump(server)
+                                server.playerList.getPlayer(playerB.uuid) == null &&
+                                    RunRegistry.get(activeRunId)?.pendingPlayers?.contains(playerB.uuid) == true
+                            }, onSuccess = {
+                                val feet = obeliskPos.above()
+                                val original = helper.level.getBlockState(feet)
+                                helper.assertTrue(helper.level.getBlockEntity(feet) == null, "Fixture landing must not contain a block entity")
+                                helper.level.setBlockAndUpdate(feet, Blocks.STONE.defaultBlockState())
+                                try {
+                                    helper.assertTrue(RunRegistry.finishRun(server, activeRunId), "Expected close to begin")
+                                    val saved = RunSavedData.get(server).get(activeRunId)
+                                    helper.assertTrue(saved?.state == com.goodcontent.timedexpeditions.runtime.run.RunState.FINISHING &&
+                                        saved.pendingPlayers == setOf(playerA.uuid, playerB.uuid) &&
+                                        playerA.serverLevel().dimension() == instance.levelKey,
+                                        "A blocked online traveler and an offline traveler must both retain saved returns")
+                                } finally {
+                                    helper.level.setBlockAndUpdate(feet, original)
+                                }
+                                helper.assertTrue(RunRegistry.returnPlayer(playerA), "Clearing the obstruction must allow the pending return")
+                                helper.assertTrue(RunRegistry.get(activeRunId)?.pendingPlayers == setOf(playerB.uuid),
+                                    "Returning the online traveler must not discard the offline assignment")
+                                val reconnect = connectHeadlessPlayer(helper, playerB.gameProfile)
+                                try {
+                                    helper.assertTrue(reconnect.player.serverLevel().dimension() == originDimension &&
+                                        RunRegistry.getRun(playerB.uuid) == null && RunSavedData.get(server).get(activeRunId) == null,
+                                        "An offline traveler must be extracted on login before the closing record is retired")
+                                    helper.succeed()
+                                } finally {
+                                    reconnect.close(server)
+                                    clientA.close(server)
+                                }
+                            })
+                            return@sharedArrived
+                        }
                         helper.assertTrue(RunRegistry.returnPlayer(playerA), "Expected first player return to succeed")
                         val afterFirstReturn = requireNotNull(RunRegistry.get(activeRunId)) {
                             "Expected shared run to remain until its final player returns"
@@ -1952,6 +2055,7 @@ object ObeliskGameTestSupport {
     }
 
     fun terrainClearingTaskIsRemoved(helper: GameTestHelper) {
+        DisposableFontTerrainFixture.requireOwned(helper.level.server)
         val center = helper.absolutePos(BlockPos(20, 3, 20))
         prepareGenerationSurface(helper, center)
         val obstructionLayerY = center.y + 1
@@ -2178,7 +2282,7 @@ object ObeliskGameTestSupport {
         }
     }
 
-    private fun connectHeadlessPlayer(helper: GameTestHelper): ConnectedTestClient {
+    private fun connectHeadlessPlayer(helper: GameTestHelper, profile: GameProfile? = null): ConnectedTestClient {
         val server = helper.level.server
         val serverConnectionListener = requireNotNull(server.connection) { "Expected server connection listener to be available" }
         val existingConnections = synchronized(serverConnectionListener.connections) {
@@ -2197,7 +2301,7 @@ object ObeliskGameTestSupport {
         NetworkHooks.registerServerLoginChannel(serverConnection, ClientIntentionPacket("localhost", 0, ConnectionProtocol.LOGIN))
 
         val player = server.playerList.getPlayerForLogin(
-            GameProfile(
+            profile ?: GameProfile(
                 UUID.randomUUID(),
                 "test-obelisk-${UUID.randomUUID().toString().substring(0, 8)}"
             )
@@ -2501,6 +2605,7 @@ object ObeliskGameTestSupport {
     }
 
     private fun writeGenerationSurfaceSlice(helper: GameTestHelper, center: BlockPos, startY: Int, endY: Int) {
+        DisposableFontTerrainFixture.requireOwned(helper.level.server)
         for (dx in -20..20) {
             for (dz in -20..20) {
                 for (y in startY..endY) {
@@ -2539,6 +2644,7 @@ object ObeliskGameTestSupport {
     }
 
     private fun prepareCliffsideGenerationSurface(helper: GameTestHelper, center: BlockPos) {
+        DisposableFontTerrainFixture.requireOwned(helper.level.server)
         for (dx in -28..28) {
             for (dz in -28..28) {
                 val ridge = Math.floorDiv(dx + 28, 8)
@@ -2583,6 +2689,7 @@ object ObeliskGameTestSupport {
     }
 
     private fun prepareUnderwaterGenerationSurface(helper: GameTestHelper, center: BlockPos, waterDepth: Int): Int {
+        DisposableFontTerrainFixture.requireOwned(helper.level.server)
         val waterTopY = center.y + waterDepth
         for (dx in -20..20) {
             for (dz in -20..20) {
@@ -2713,14 +2820,11 @@ object ObeliskGameTestSupport {
     }
 
     private fun writeJsonFile(path: Path, value: Any) {
-        Files.createDirectories(path.parent)
-        Files.writeString(path, gson.toJson(value))
+        ObeliskFixtureConfigScope.write(path, gson.toJson(value))
     }
 
     private fun deleteTestConfigs() {
-        deleteMatching(ObeliskDataManager.definitionsPath(), "test_")
-        deleteMatching(ObeliskDataManager.rewardsPath(), "test_")
-        deleteMatching(ObeliskDataManager.worldgenFamiliesPath(), "test_")
+        ObeliskFixtureConfigScope.restoreWrites()
     }
 
     private fun configureActivationTestDimensionDrink(server: net.minecraft.server.MinecraftServer) {
@@ -2740,18 +2844,7 @@ object ObeliskGameTestSupport {
         reloadDataWithCommand(server)
     }
 
-    private fun deleteTestInstanceTemplates() {
-        deleteMatching(InstanceTemplateDataManager.templatesPath(), "test_")
-    }
-
-    private fun deleteMatching(dir: Path, prefix: String) {
-        if (!Files.isDirectory(dir)) return
-        Files.list(dir).use { paths ->
-            paths
-                .filter { path -> path.fileName.toString().startsWith(prefix) && path.fileName.toString().endsWith(".json") }
-                .forEach(Files::deleteIfExists)
-        }
-    }
+    private fun deleteTestInstanceTemplates() = ObeliskFixtureConfigScope.restoreWrites()
 
     private fun reloadData() {
         ObeliskDataManager.reload()

@@ -56,6 +56,7 @@ public final class ExecutionReporter implements TestReporter {
 
     private void record(GameTestInfo test, String status) {
         if (!test.getStructureName().startsWith("timed_expeditions:")) return;
+        ObeliskFixtureConfigScope.finish(test.getTestFunction().getBatchName());
         var result = new LinkedHashMap<String, Object>();
         result.put("id", test.getTestName());
         result.put("status", status);

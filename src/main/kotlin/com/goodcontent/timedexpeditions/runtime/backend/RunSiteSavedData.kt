@@ -1,5 +1,9 @@
 package com.goodcontent.timedexpeditions.runtime.backend
 
+import com.goodcontent.timedexpeditions.runtime.loadOverworldData
+import com.goodcontent.timedexpeditions.runtime.optionalBlockPos
+import com.goodcontent.timedexpeditions.runtime.optionalSiteBounds
+import com.goodcontent.timedexpeditions.runtime.requiredCompoundList
 import net.minecraft.core.BlockPos
 import net.minecraft.core.registries.Registries
 import net.minecraft.nbt.CompoundTag
@@ -69,7 +73,7 @@ class RunSiteSavedData private constructor(
         const val SCHEMA_VERSION = 1
 
         fun get(server: MinecraftServer): RunSiteSavedData {
-            return server.overworld().dataStorage.computeIfAbsent(::load, ::RunSiteSavedData, DATA_NAME)
+            return loadOverworldData(server, DATA_NAME, ::load, ::RunSiteSavedData)
         }
 
         fun load(tag: CompoundTag): RunSiteSavedData {
@@ -78,10 +82,10 @@ class RunSiteSavedData private constructor(
                 "Unsupported Timed Dimensional Expeditions run-site schema $schema; expected $SCHEMA_VERSION. Refusing to rewrite world data."
             }
             val loaded = linkedMapOf<UUID, RunSiteRecord>()
-            val list = tag.getList("sites", CompoundTag.TAG_COMPOUND.toInt())
+            val list = tag.requiredCompoundList("sites")
             for (index in 0 until list.size) {
-                val record = RunSiteRecord.fromTag(list.getCompound(index)) ?: continue
-                loaded[record.siteId] = record
+                val record = requireNotNull(RunSiteRecord.fromTag(list.getCompound(index))) { "Invalid run-site record at index $index" }
+                require(loaded.putIfAbsent(record.siteId, record) == null) { "Duplicate run-site ID ${record.siteId}" }
             }
             return RunSiteSavedData(loaded)
         }
@@ -103,17 +107,34 @@ data class RunSiteRecord(
     var spawnPos: BlockPos? = null,
     var createdGameTime: Long = 0L,
     var updatedGameTime: Long = createdGameTime,
-    var cooldownUntilGameTime: Long = 0L
+    var cooldownUntilGameTime: Long = 0L,
+    // Prepared reservations are server-lifetime capabilities, not saved terrain identity.
+    private var preparedReservation: UUID? = null
 ) {
-    fun preparedHandle(): PreparedSiteHandle = PreparedSiteHandle(
-        siteId = siteId,
-        templateId = templateId,
-        backendLevelKey = backendLevelKey,
-        siteCenter = siteCenter,
-        siteBounds = siteBounds
-    )
+    internal fun issuePreparedReservation(): PreparedSiteHandle {
+        check(state == SiteState.PREPARED && runId == null)
+        val reservationId = UUID.randomUUID()
+        preparedReservation = reservationId
+        return PreparedSiteHandle(siteId, templateId, backendLevelKey, siteCenter, siteBounds, reservationId)
+    }
+
+    internal fun ownsPreparedReservation(handle: PreparedSiteHandle): Boolean = state == SiteState.PREPARED &&
+        runId == null && preparedReservation == handle.reservationId && siteId == handle.siteId &&
+        templateId == handle.templateId && backendLevelKey == handle.backendLevelKey &&
+        siteCenter == handle.siteCenter && siteBounds == handle.siteBounds
+
+    internal fun activate(handle: PreparedSiteHandle, runId: UUID, ownerId: UUID?, gameTime: Long): ActiveSiteHandle? {
+        if (!ownsPreparedReservation(handle)) return null
+        preparedReservation = null
+        state = SiteState.ACTIVE
+        this.runId = runId
+        this.ownerId = ownerId
+        updatedGameTime = gameTime
+        return activeHandle()
+    }
 
     fun activeHandle(): ActiveSiteHandle? {
+        if (state != SiteState.ACTIVE) return null
         val activeRunId = runId ?: return null
         return ActiveSiteHandle(
             siteId = siteId,
@@ -121,8 +142,21 @@ data class RunSiteRecord(
             templateId = templateId,
             backendLevelKey = backendLevelKey,
             siteCenter = siteCenter,
-            siteBounds = siteBounds
+            siteBounds = siteBounds,
+            spawnPos = spawnPos
         )
+    }
+
+    internal fun ownsActiveRun(handle: ActiveSiteHandle): Boolean = state == SiteState.ACTIVE &&
+        siteId == handle.siteId && runId == handle.runId && templateId == handle.templateId && backendLevelKey == handle.backendLevelKey
+
+    internal fun retire(handle: ActiveSiteHandle, gameTime: Long): Boolean {
+        if (!ownsActiveRun(handle)) return false
+        state = SiteState.PREPARED
+        runId = null
+        ownerId = null
+        updatedGameTime = gameTime
+        return true
     }
 
     fun deepCopy(): RunSiteRecord = copy()
@@ -150,8 +184,12 @@ data class RunSiteRecord(
             val siteId = parseUuid(tag.getString("site_id")) ?: return null
             val templateId = tag.getString("template_id").takeIf { it.isNotBlank() } ?: return null
             val backendLevelKey = parseLevelKey(tag.getString("backend_level_key")) ?: return null
-            val siteCenter = if (tag.contains("site_center")) decodeBlockPos(tag.getCompound("site_center")) else return null
-            val siteBounds = if (tag.contains("site_bounds")) decodeBounds(tag.getCompound("site_bounds")) else return null
+            val siteCenter = tag.optionalBlockPos("site_center") ?: return null
+            val siteBounds = tag.optionalSiteBounds("site_bounds") ?: return null
+            if (!tag.contains("site_index", Tag.TAG_LONG.toInt())) return null
+            val state = SiteState.entries.firstOrNull { it.name == tag.getString("state") } ?: return null
+            val runId = tag.optionalUuid("run_id")
+            require((state == SiteState.ACTIVE) == (runId != null)) { "Inconsistent ownership on run site $siteId" }
             return RunSiteRecord(
                 siteId = siteId,
                 templateId = templateId,
@@ -159,12 +197,12 @@ data class RunSiteRecord(
                 siteCenter = siteCenter,
                 siteBounds = siteBounds,
                 siteIndex = tag.getLong("site_index"),
-                originLevelKey = parseLevelKey(tag.getString("origin_level_key")),
-                originObeliskPos = if (tag.contains("origin_obelisk_pos")) decodeBlockPos(tag.getCompound("origin_obelisk_pos")) else null,
-                state = runCatching { SiteState.valueOf(tag.getString("state")) }.getOrDefault(SiteState.SCARRED),
-                runId = parseUuid(tag.getString("run_id")),
-                ownerId = parseUuid(tag.getString("owner_id")),
-                spawnPos = if (tag.contains("spawn_pos")) decodeBlockPos(tag.getCompound("spawn_pos")) else null,
+                originLevelKey = tag.optionalLevelKey("origin_level_key"),
+                originObeliskPos = tag.optionalBlockPos("origin_obelisk_pos"),
+                state = state,
+                runId = runId,
+                ownerId = tag.optionalUuid("owner_id"),
+                spawnPos = tag.optionalBlockPos("spawn_pos"),
                 createdGameTime = tag.getLong("created_game_time"),
                 updatedGameTime = tag.getLong("updated_game_time"),
                 cooldownUntilGameTime = tag.getLong("cooldown_until_game_time")
@@ -177,8 +215,6 @@ data class RunSiteRecord(
             putInt("z", pos.z)
         }
 
-        private fun decodeBlockPos(tag: CompoundTag): BlockPos = BlockPos(tag.getInt("x"), tag.getInt("y"), tag.getInt("z"))
-
         private fun encodeBounds(bounds: SiteBounds): CompoundTag = CompoundTag().apply {
             putInt("min_x", bounds.minX)
             putInt("min_y", bounds.minY)
@@ -188,20 +224,17 @@ data class RunSiteRecord(
             putInt("max_z", bounds.maxZ)
         }
 
-        private fun decodeBounds(tag: CompoundTag): SiteBounds = SiteBounds(
-            minX = tag.getInt("min_x"),
-            minY = tag.getInt("min_y"),
-            minZ = tag.getInt("min_z"),
-            maxX = tag.getInt("max_x"),
-            maxY = tag.getInt("max_y"),
-            maxZ = tag.getInt("max_z")
-        )
-
         private fun parseLevelKey(raw: String): ResourceKey<Level>? {
             if (raw.isBlank()) return null
-            val location = runCatching { ResourceLocation(raw) }.getOrNull() ?: return null
+            val location = ResourceLocation.tryParse(raw)?.takeIf { it.path.isNotBlank() } ?: return null
             return ResourceKey.create(Registries.DIMENSION, location)
         }
+
+        private fun CompoundTag.optionalLevelKey(key: String): ResourceKey<Level>? =
+            if (contains(key)) requireNotNull(parseLevelKey(getString(key))) { "Invalid $key dimension" } else null
+
+        private fun CompoundTag.optionalUuid(key: String): UUID? =
+            if (contains(key)) requireNotNull(parseUuid(getString(key))) { "Invalid $key ID" } else null
 
         private fun parseUuid(raw: String): UUID? {
             if (raw.isBlank()) return null

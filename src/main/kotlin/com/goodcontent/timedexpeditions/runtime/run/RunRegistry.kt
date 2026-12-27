@@ -49,6 +49,7 @@ object RunRegistry : RunService {
     private val runs = linkedMapOf<UUID, RunRecord>()
     private val playerRunIds = linkedMapOf<UUID, UUID>()
     private val returningPlayers = linkedSetOf<UUID>()
+    private val enteringPlayers = linkedSetOf<UUID>()
     private var totalEntries = 0L
     private var totalReturns = 0L
     private var forcedCleanups = 0L
@@ -92,47 +93,55 @@ object RunRegistry : RunService {
         return playerRunIds[player.uuid] == null
     }
 
-    fun returnPlayer(player: ServerPlayer, disqualify: Boolean = true): Boolean {
-        val record = mutableRunForPlayer(player.uuid)
-        val companionSource = player.serverLevel()
-        val returnContext = record
-            // This event records a completed Font extraction, not a challenge reward. A player
-            // who leaves through the return font (or is extracted as a font expires) still made
-            // the trip; only final death prevents a living extraction from being reported.
-            ?.takeIf { player.uuid in it.survivors && player.uuid !in it.disqualifiedPlayers }
-            ?.let(FontEventContextResolver::resolve)
+    fun returnPlayer(player: ServerPlayer, disqualify: Boolean = true): Boolean =
+        settleReturn(player, mutableRunForPlayer(player.uuid), disqualify, reportEvent = true, reason = "player-return")
 
-        returningPlayers += player.uuid
-        val result = try {
-            backend.returnPlayer(player)
+    private fun settleReturn(player: ServerPlayer, record: RunRecord?, disqualify: Boolean, reportEvent: Boolean, reason: String): Boolean {
+        if (!returningPlayers.add(player.uuid)) return false
+        try {
+            val companionSource = player.serverLevel()
+            val result = try {
+                backend.returnPlayer(player)
+            } catch (failure: Exception) {
+                logger.error("Font return failed; retaining assignment for player {} and run {}", player.uuid, record?.id, failure)
+                ReturnRunResult.Rejected("transport failed")
+            }
+            val returned = result == ReturnRunResult.Returned
+            if (com.goodcontent.timedexpeditions.PlaytestDiagnostics.LOG.enabled("transport")) {
+                com.goodcontent.timedexpeditions.PlaytestDiagnostics.LOG.debug("transport", "font.return", playerContext(player),
+                    if (returned) "returned" else "rejected",
+                    when (result) { ReturnRunResult.Returned -> "native_transport"; ReturnRunResult.NotBound -> "not_bound"; else -> "backend_rejected" },
+                    { com.goodcontent.timedexpeditions.diagnostics.PlaytestLog.fields("run", record?.id ?: "none", "binding_retained", !returned && record != null) })
+            }
+            if (!returned) return false
+
+            val eligible = reportEvent && record != null && player.uuid in record.survivors &&
+                player.uuid !in record.disqualifiedPlayers && player.uuid !in record.returnOnlyPlayers
+            detachPlayer(record, player.uuid, disqualify)
+            if (!playerRunIds.containsKey(player.uuid)) backend.clearPlayer(player.uuid)
+            totalReturns++
+            player.fallDistance = 0.0f
+            if (record != null && runs[record.id] === record) {
+                RunSavedData.get(player.server).upsert(record)
+            }
+            // Transport and durable detachment precede optional companion/event callbacks.
+            try {
+                FontCompanions.onReturn(player, companionSource)
+            } catch (failure: Exception) {
+                logger.error("Font companion return callback failed for {}", player.uuid, failure)
+            }
+            if (eligible && record != null) {
+                try {
+                    FontEventContextResolver.resolve(record)?.let { postAggregateReturnEvent(player, record, it) }
+                } catch (failure: Exception) {
+                    logger.error("Font return event failed for run {}", record.id, failure)
+                }
+            }
+            persistOrClose(player.server, record, reason)
+            return true
         } finally {
             returningPlayers -= player.uuid
         }
-
-        when (result) {
-            ReturnRunResult.Returned -> {
-                FontCompanions.onReturn(player, companionSource)
-                // Assignment is consumed only after the backend confirms transport. A failed
-                // return remains retryable and must not lose the player's run binding.
-                detachPlayer(record, player.uuid, disqualify)
-                backend.clearPlayer(player.uuid)
-                totalReturns++
-                player.fallDistance = 0.0f
-                if (record != null && returnContext != null) {
-                    postAggregateReturnEvent(player, record, returnContext)
-                }
-            }
-            ReturnRunResult.NotBound,
-            is ReturnRunResult.Rejected -> forcedCleanups++
-        }
-        if (com.goodcontent.timedexpeditions.PlaytestDiagnostics.LOG.enabled("transport")) {
-            com.goodcontent.timedexpeditions.PlaytestDiagnostics.LOG.debug("transport", "font.return", playerContext(player),
-                if (result == ReturnRunResult.Returned) "returned" else "rejected",
-                when (result) { ReturnRunResult.Returned -> "native_transport"; ReturnRunResult.NotBound -> "not_bound"; else -> "backend_rejected" },
-                { com.goodcontent.timedexpeditions.diagnostics.PlaytestLog.fields("run", record?.id ?: "none", "binding_retained", result != ReturnRunResult.Returned && record != null) })
-        }
-        persistOrClose(player.server, record, "player-return")
-        return result == ReturnRunResult.Returned
     }
 
     fun drinkReturnFont(player: ServerPlayer): String = if (returnPlayer(player)) {
@@ -166,6 +175,15 @@ object RunRegistry : RunService {
     internal fun recordMonsterDeath(server: MinecraftServer, levelKey: ResourceKey<Level>, pos: BlockPos): Boolean = false
 
     fun activateObelisk(player: ServerPlayer, obelisk: ObeliskBlockEntity, pos: BlockPos): String? {
+        if (!enteringPlayers.add(player.uuid)) return "Your Font entry is already in progress."
+        try {
+            return activateObeliskOnce(player, obelisk, pos)
+        } finally {
+            enteringPlayers -= player.uuid
+        }
+    }
+
+    private fun activateObeliskOnce(player: ServerPlayer, obelisk: ObeliskBlockEntity, pos: BlockPos): String? {
         if (!obelisk.blockState.`is`(ModBlocks.OBELISK.get()) ||
             !obelisk.blockState.getValue(com.goodcontent.timedexpeditions.content.ObeliskBlock.BOUND)) {
             outcome("font.activate", "rejected", "unbound_origin", originId = obelisk.obeliskId)
@@ -242,24 +260,19 @@ object RunRegistry : RunService {
         runs.clear()
         playerRunIds.clear()
         returningPlayers.clear()
+        enteringPlayers.clear()
         FontChunkTicketManager.clearRuntimeState()
-        val restored = RunSavedData.get(event.server).values()
-            .filter { it.state != RunState.FINISHED && it.state != RunState.FAILED }
-            .sortedByDescending { it.updatedGameTime }
-            .take(MAX_ACTIVE_SESSIONS)
-        restored.forEach { saved ->
-            val record = saved.restoredDormantCopy()
-            if (record.pendingPlayers.isEmpty()) {
-                activeHandle(event.server, record)?.let { backend.destroyRun(event.server, it, "empty-restored-run") }
-                clearOriginObelisk(event.server, record)
-                return@forEach
-            }
-            runs[record.id] = record
-            record.pendingPlayers.forEach { playerRunIds[it] = record.id }
+        val saved = RunSavedData.get(event.server)
+        val restored = restoreRunAssignments(saved.values())
+        restored.retained.forEach { runs[it.id] = it }
+        playerRunIds.putAll(restored.byPlayer)
+        saved.replaceAll(runs.values)
+        restored.empty.forEach { record ->
+            activeHandle(event.server, record)?.let { backend.destroyRun(event.server, it, "empty-restored-run") }
+            clearOriginObelisk(event.server, record)
         }
-        RunSavedData.get(event.server).replaceAll(runs.values)
-        if (restored.isNotEmpty()) {
-            logger.info("Restored {} dimensional font sessions dormant without chunk tickets", restored.size)
+        if (runs.isNotEmpty()) {
+            logger.info("Restored {} dimensional font sessions dormant without chunk tickets", runs.size)
         }
     }
 
@@ -293,22 +306,29 @@ object RunRegistry : RunService {
     fun onPlayerLoggedIn(event: PlayerEvent.PlayerLoggedInEvent) {
         val player = event.entity as? ServerPlayer ?: return
         val record = mutableRunForPlayer(player.uuid) ?: return
-        val handle = activeHandle(player.server, record)
-        if (handle == null) {
-            clearPlayerAssignment(player.server, player.uuid)
+        if (record.state == RunState.FINISHING || player.uuid in record.returnOnlyPlayers) {
+            if (!settleReturn(player, record, disqualify = false, reportEvent = record.reportReturnOnClose, reason = "reconnect-return")) {
+                notifyPendingReturn(player)
+            }
+            return
+        }
+        if (activeHandle(player.server, record) == null) {
+            closeRun(player.server, record.id, "site-unavailable")
+            if (playerRunIds[player.uuid] == record.id) notifyPendingReturn(player)
             return
         }
         if (player.uuid in record.pendingPlayers) {
-            if (!FontChunkTicketManager.acquire(player.server, record)) {
-                player.sendSystemMessage(net.minecraft.network.chat.Component.literal("The dimensional font origin is unavailable; this run was closed."))
-                if (!returnPlayer(player)) clearPlayerAssignment(player.server, player.uuid)
+            val origin = getOriginObelisk(player.server, record)
+            if (origin == null || !FontChunkTicketManager.acquire(player.server, record)) {
+                closeRun(player.server, record.id, "origin-ticket-unavailable")
+                if (playerRunIds[player.uuid] == record.id) notifyPendingReturn(player)
                 return
             }
             record.pendingPlayers -= player.uuid
             record.activePlayers += player.uuid
             record.state = RunState.ACTIVE
             record.updatedGameTime = currentGameTime(player.server)
-            getOriginObelisk(player.server, record)?.setActiveRun(record.id)
+            origin.setActiveRun(record.id)
             RunSavedData.get(player.server).upsert(record)
         }
     }
@@ -353,10 +373,8 @@ object RunRegistry : RunService {
         // A clean restart is a pause, not an extraction. Save every participant as
         // pending and release runtime tickets without destroying the recorded site.
         runs.values.forEach { record ->
-            record.pendingPlayers += record.activePlayers
             record.activePlayers.forEach { backend.clearPlayer(it) }
-            record.activePlayers.clear()
-            record.state = RunState.WARMING_UP
+            record.suspendPlayers()
             record.updatedGameTime = currentGameTime(event.server)
             RunBossBarManager.removeBossBar(record.id)
             FontChunkTicketManager.release(event.server, record)
@@ -369,6 +387,7 @@ object RunRegistry : RunService {
         runs.clear()
         playerRunIds.clear()
         returningPlayers.clear()
+        enteringPlayers.clear()
         FontChunkTicketManager.clearRuntimeState()
     }
 
@@ -444,10 +463,18 @@ object RunRegistry : RunService {
         return when (val result = backend.enterPlayer(player, handle)) {
             EnterRunResult.Entered -> {
                 if (!chargeSource.drainCharge(entryCost)) {
+                    // Transport already succeeded. Own the pending return before asking the
+                    // backend to undo it; no debit means no active membership or reward.
+                    record.retainUnpaidArrival(player.uuid)
+                    record.updatedGameTime = currentGameTime(server)
+                    playerRunIds[player.uuid] = record.id
+                    RunSavedData.get(server).upsert(record)
                     outcome("font.entry", "rollback_requested", "charge_changed", record.id, record.obeliskId)
-                    backend.returnPlayer(player)
-                    backend.clearPlayer(player.uuid)
-                    return "The font no longer has enough charge."
+                    if (settleReturn(player, record, disqualify = true, reportEvent = false, reason = "unpaid-entry-return")) {
+                        return "The font no longer has enough charge. You were returned to its origin."
+                    }
+                    persistOrClose(server, record, "unpaid-entry-pending")
+                    return "The font no longer has enough charge. Your return is saved; use /font return when the origin is available."
                 }
                 record.activePlayers += player.uuid
                 record.participants += player.uuid
@@ -482,38 +509,42 @@ object RunRegistry : RunService {
     ): Boolean {
         val record = runs[runId] ?: return false
         if (record.state == RunState.FINISHING || record.state == RunState.FINISHED) return false
-        val returnContext = record.takeIf { successfulCompletion || extraction }?.let(FontEventContextResolver::resolve)
-        record.state = RunState.FINISHING
-        (record.activePlayers + record.pendingPlayers).toList().forEach { playerId ->
-            val player = server.playerList.getPlayer(playerId)
-            if (player != null) {
-                returningPlayers += playerId
-                val companionSource = player.serverLevel()
-                val result = try {
-                    backend.returnPlayer(player)
-                } finally {
-                    returningPlayers -= playerId
-                }
-                outcome("font.close_transport", if (result == ReturnRunResult.Returned) "returned" else "rejected",
-                    if (result == ReturnRunResult.Returned) "native_transport" else "backend_not_returned", record.id, record.obeliskId)
-                if (result == ReturnRunResult.Returned) {
-                    FontCompanions.onReturn(player, companionSource)
-                    if (returnContext != null) postAggregateReturnEvent(player, record, returnContext)
+        // Keep the origin and every unreturned traveler in the saved record, even if nobody
+        // is online or the destination currently cannot accept a return.
+        record.beginClosing(successfulCompletion || extraction)
+        record.updatedGameTime = currentGameTime(server)
+        RunSavedData.get(server).upsert(record)
+        RunBossBarManager.removeBossBar(runId)
+        try {
+            for (playerId in record.pendingPlayers.toList()) {
+                if (runs[runId] !== record || playerRunIds[playerId] != runId) continue
+                val player = server.playerList.getPlayer(playerId) ?: continue
+                if (!settleReturn(player, record, disqualify = false, reportEvent = record.reportReturnOnClose, reason = reason)) {
+                    notifyPendingReturn(player)
                 }
             }
-            backend.clearPlayer(playerId)
-            playerRunIds.remove(playerId)
+        } finally {
+            if (runs[runId] === record) {
+                finishClosedRun(server, record, reason)
+                FontChunkTicketManager.release(server, record)
+            }
         }
-        record.activePlayers.clear()
-        record.pendingPlayers.clear()
-        RunBossBarManager.removeBossBar(runId)
+        return true
+    }
+
+    private fun finishClosedRun(server: MinecraftServer, record: RunRecord, reason: String) {
+        if (runs[record.id] !== record || record.state != RunState.FINISHING || record.pendingPlayers.isNotEmpty()) return
         FontChunkTicketManager.release(server, record)
         clearOriginObelisk(server, record)
         activeHandle(server, record)?.let { backend.destroyRun(server, it, reason) }
-        runs.remove(runId)
-        RunSavedData.get(server).remove(runId)
-        outcome("font.close", "bindings_cleared", reason, runId, record.obeliskId)
-        return true
+        runs.remove(record.id)
+        RunSavedData.get(server).remove(record.id)
+        outcome("font.close", "bindings_cleared", reason, record.id, record.obeliskId)
+    }
+
+    private fun notifyPendingReturn(player: ServerPlayer) {
+        player.sendSystemMessage(net.minecraft.network.chat.Component.literal(
+            "The Font could not return you. Your return is still saved; use /font return when the origin is available."))
     }
 
     private fun playerContext(player: ServerPlayer) = com.goodcontent.timedexpeditions.diagnostics.PlaytestLog.Context(
@@ -527,7 +558,16 @@ object RunRegistry : RunService {
     }
 
     private fun persistOrClose(server: MinecraftServer, record: RunRecord?, reason: String) {
-        if (record == null) return
+        if (record == null || runs[record.id] !== record) return
+        if (record.state == RunState.FINISHING) {
+            if (record.pendingPlayers.isEmpty()) {
+                finishClosedRun(server, record, reason)
+            } else {
+                record.updatedGameTime = currentGameTime(server)
+                RunSavedData.get(server).upsert(record)
+            }
+            return
+        }
         if (record.activePlayers.isEmpty() && record.pendingPlayers.isEmpty()) {
             closeRun(server, record.id, reason)
         } else {
@@ -548,10 +588,11 @@ object RunRegistry : RunService {
     }
 
     private fun detachPlayer(record: RunRecord?, playerId: UUID, disqualify: Boolean) {
-        playerRunIds.remove(playerId)
         if (record == null) return
+        playerRunIds.remove(playerId, record.id)
         record.activePlayers.remove(playerId)
         record.pendingPlayers.remove(playerId)
+        record.returnOnlyPlayers.remove(playerId)
         if (disqualify) {
             record.survivors.remove(playerId)
             record.disqualifiedPlayers += playerId
@@ -567,26 +608,16 @@ object RunRegistry : RunService {
     }
 
     private fun activeHandle(server: MinecraftServer, record: RunRecord): ActiveSiteHandle? {
-        return backend.findActiveHandle(server, record.instanceId) ?: run {
-            val levelKey = record.backendLevelKey ?: return null
-            val center = record.backendSiteCenter ?: return null
-            val bounds = record.backendSiteBounds ?: return null
-            ActiveSiteHandle(record.instanceId, record.id, record.instanceTemplateId, levelKey, center, bounds)
+        return backend.findActiveHandle(server, record.instanceId)?.takeIf {
+            it.runId == record.id && it.templateId == record.instanceTemplateId && it.backendLevelKey == record.backendLevelKey
         }
     }
 
     private fun refreshSpawnPos(server: MinecraftServer, record: RunRecord) {
-        val status = backend.pollPreparedSite(
-            server,
-            com.goodcontent.timedexpeditions.runtime.backend.PreparedSiteHandle(
-                record.instanceId,
-                record.instanceTemplateId,
-                record.backendLevelKey ?: return,
-                record.backendSiteCenter ?: return,
-                record.backendSiteBounds ?: return
-            )
-        ) as? PreparedSiteStatus.Ready ?: return
-        status.spawnPos.takeIf { it != BlockPos.ZERO }?.let { record.spawnPos = it.immutable() }
+        val handle = activeHandle(server, record) ?: return
+        record.backendSiteCenter = handle.siteCenter.immutable()
+        record.backendSiteBounds = handle.siteBounds
+        handle.spawnPos?.takeIf { it != BlockPos.ZERO }?.let { record.spawnPos = it.immutable() }
     }
 
     private fun postFontEnterEvent(player: ServerPlayer, record: RunRecord) {
@@ -626,7 +657,8 @@ object RunRegistry : RunService {
                 record.activePlayers -= playerId
                 record.pendingPlayers += playerId
             } else if (handle == null) {
-                if (!returnPlayer(player)) clearPlayerAssignment(server, playerId)
+                closeRun(server, record.id, "site-unavailable")
+                return
             } else if (backend.isPlayerInRun(player, handle)) {
                 // A player reaches this branch only while still in the active Font dimension.
                 // This is an admitted immediate-risk window, so it may stop
@@ -662,13 +694,15 @@ object RunRegistry : RunService {
         val level = record.originLevelKey?.let(server::getLevel) ?: return null
         val pos = record.originObeliskPos ?: return null
         level.getChunk(pos.x shr 4, pos.z shr 4)
-        return level.getBlockEntity(pos) as? ObeliskBlockEntity
+        return (level.getBlockEntity(pos) as? ObeliskBlockEntity)?.takeIf {
+            it.obeliskId == record.obeliskId && (it.activeRunId == null || it.activeRunId == record.id)
+        }
     }
 
     private fun clearOriginObelisk(server: MinecraftServer, record: RunRecord) {
         val level = record.originLevelKey?.let(server::getLevel) ?: return
         val obelisk = record.originObeliskPos?.let(level::getBlockEntity) as? ObeliskBlockEntity ?: return
-        if (obelisk.activeRunId == record.id) obelisk.setActiveRun(null)
+        if (obelisk.obeliskId == record.obeliskId && obelisk.activeRunId == record.id) obelisk.setActiveRun(null)
     }
 
     private fun templateIdForDefinition(definitionId: String): String =

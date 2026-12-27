@@ -217,10 +217,45 @@ tasks.named('processNativeFixtureResources') {
             throw new GradleException('Missing freshly generated native Font refmap')
     }
 }
+def validateDisposableTerrainFixture = { File properties ->
+    def noFollow = java.nio.file.LinkOption.NOFOLLOW_LINKS
+    def directory = gameTestRunDirectory.toPath().toAbsolutePath().normalize()
+    def fixtureRoot = layout.buildDirectory.dir('gametest').get().asFile.toPath().toAbsolutePath().normalize()
+    if (directory.parent != fixtureRoot || directory.fileName.toString() != gameTestRunId
+            || directory.toFile().canonicalFile.toPath() != directory) {
+        throw new GradleException('Native Font terrain fixture must use its exact nonredirected attempt directory')
+    }
+    if (['server.properties', 'logs', 'gameteststructures'].any { java.nio.file.Files.isSymbolicLink(directory.resolve(it)) }) {
+        throw new GradleException('Native Font terrain fixture has redirected inputs or logs: ' + directory)
+    }
+    if (!java.nio.file.Files.isRegularFile(properties.toPath(), noFollow)) {
+        throw new GradleException('Native Font terrain settings must be a regular file: ' + properties)
+    }
+    def settings = new Properties()
+    properties.withInputStream { settings.load(it) }
+    def levelName = settings.getProperty('level-name', 'world')
+    if (!(levelName ==~ /[A-Za-z0-9_][A-Za-z0-9_-]*/)) {
+        throw new GradleException('Native Font terrain level-name must be a safe directory name: ' + levelName)
+    }
+    if ([levelName, 'execution.json', 'native-diagnostic-nonce', 'source-terrain-fixture.json', 'terrain-fixture.claimed'].any {
+        !java.nio.file.Files.notExists(directory.resolve(it), noFollow)
+    }) {
+        throw new GradleException('Refusing reused native Font terrain fixture: ' + directory)
+    }
+    [directory: directory, levelName: levelName]
+}
+
+tasks.matching { it.name in ['syncGameTestServerProperties', 'syncGameTestStructuresGameTest'] }.configureEach {
+    doFirst { validateDisposableTerrainFixture(file('src/gametest/server.properties')) }
+}
 tasks.matching { it.name == 'runGameTestServer' }.configureEach {
     doFirst {
-        gameTestRunDirectory.mkdirs()
-        new File(gameTestRunDirectory, 'native-diagnostic-nonce').text = gameTestRunId
+        def fixture = validateDisposableTerrainFixture(new File(gameTestRunDirectory, 'server.properties'))
+        def create = java.nio.file.StandardOpenOption.CREATE_NEW
+        java.nio.file.Files.writeString(fixture.directory.resolve('native-diagnostic-nonce'), gameTestRunId, create)
+        java.nio.file.Files.writeString(fixture.directory.resolve('source-terrain-fixture.json'),
+                groovy.json.JsonOutput.toJson([attempt: gameTestRunId, directory: fixture.directory.toString(),
+                                              level_name: fixture.levelName, old_world_absent: true]), create)
     }
 }
 
@@ -319,7 +354,10 @@ tasks.register('verifyNativeDiagnosticContracts', Exec) {
     dependsOn tasks.named('compileNativeFixtureJava')
     commandLine 'python3', '-B', '-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_native_diagnostics.py'
 }
-tasks.named('verifyFast').configure { dependsOn 'verifyNativeDiagnosticContracts' }
+tasks.register('verifyProductionHarnessIsolation', Exec) {
+    commandLine 'python3', '-B', '-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_production_harness_isolation.py'
+}
+tasks.named('verifyFast').configure { dependsOn 'verifyNativeDiagnosticContracts', 'verifyProductionHarnessIsolation' }
 tasks.matching { it.name == 'runGameTestServer' }.configureEach {
     doLast {
         exec { commandLine 'python3', '-B', 'scripts/check_native_diagnostics.py', gameTestRunDirectory.absolutePath }

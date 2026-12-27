@@ -1,8 +1,11 @@
 package com.goodcontent.timedexpeditions.runtime.run
 
 import com.goodcontent.timedexpeditions.api.RunHandle
+import com.goodcontent.timedexpeditions.runtime.optionalBlockPos
+import com.goodcontent.timedexpeditions.runtime.optionalSiteBounds
 import net.minecraft.core.BlockPos
 import net.minecraft.nbt.CompoundTag
+import net.minecraft.nbt.Tag
 import net.minecraft.resources.ResourceKey
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.world.level.Level
@@ -31,7 +34,9 @@ data class RunRecord(
     var totalDamageDealt: Float = 0f,
     var ticksElapsed: Long = 0L,
     var rewardsGranted: Boolean = false,
-    var state: RunState = RunState.ALLOCATED
+    var state: RunState = RunState.ALLOCATED,
+    var reportReturnOnClose: Boolean = false,
+    val returnOnlyPlayers: MutableSet<UUID> = linkedSetOf()
 ) {
     fun toHandle(): RunHandle = RunHandle(
         runId = id,
@@ -47,14 +52,31 @@ data class RunRecord(
         pendingPlayers = LinkedHashSet(pendingPlayers),
         participants = LinkedHashSet(participants),
         survivors = LinkedHashSet(survivors),
-        disqualifiedPlayers = LinkedHashSet(disqualifiedPlayers)
+        disqualifiedPlayers = LinkedHashSet(disqualifiedPlayers),
+        returnOnlyPlayers = LinkedHashSet(returnOnlyPlayers)
     )
 
-    internal fun restoredDormantCopy(): RunRecord = deepCopy().apply {
+    internal fun retainUnpaidArrival(playerId: UUID) {
+        activePlayers -= playerId
+        pendingPlayers += playerId
+        returnOnlyPlayers += playerId
+        survivors -= playerId
+        disqualifiedPlayers += playerId
+    }
+
+    internal fun beginClosing(reportReturn: Boolean) {
+        state = RunState.FINISHING
+        reportReturnOnClose = reportReturn
+        suspendPlayers()
+    }
+
+    internal fun suspendPlayers() {
         pendingPlayers += activePlayers
         activePlayers.clear()
-        state = RunState.WARMING_UP
+        if (state != RunState.FINISHING) state = RunState.WARMING_UP
     }
+
+    internal fun restoredDormantCopy(): RunRecord = deepCopy().apply { suspendPlayers() }
 
     fun toTag(): CompoundTag = CompoundTag().apply {
         putString("id", this@RunRecord.id.toString())
@@ -69,6 +91,7 @@ data class RunRecord(
         putFloat("total_damage_dealt", totalDamageDealt)
         putLong("ticks_elapsed", ticksElapsed)
         putBoolean("rewards_granted", rewardsGranted)
+        if (state == RunState.FINISHING) putBoolean("report_return_on_close", reportReturnOnClose)
         originLevelKey?.location()?.toString()?.let { putString("origin_level_key", it) }
         originObeliskPos?.let { put("origin_obelisk_pos", encodeBlockPos(it)) }
         backendLevelKey?.location()?.toString()?.let { putString("backend_level_key", it) }
@@ -77,6 +100,7 @@ data class RunRecord(
         spawnPos?.let { put("spawn_pos", encodeBlockPos(it)) }
         put("active_players", encodeUuids(activePlayers))
         put("pending_players", encodeUuids(pendingPlayers))
+        if (returnOnlyPlayers.isNotEmpty()) put("return_only_players", encodeUuids(returnOnlyPlayers))
         put("participants", encodeUuids(participants))
         put("survivors", encodeUuids(survivors))
         put("disqualified_players", encodeUuids(disqualifiedPlayers))
@@ -91,30 +115,35 @@ data class RunRecord(
                 tag.contains("definition_id") -> tag.getString("definition_id")
                 tag.contains("template_id") -> tag.getString("template_id")
                 else -> return null
+            }.takeIf { it.isNotBlank() } ?: return null
+            val instanceTemplateId = if (tag.contains("instance_template_id")) {
+                tag.getString("instance_template_id").takeIf { it.isNotBlank() } ?: return null
+            } else definitionId
+            val state = if (tag.contains("state")) {
+                RunState.entries.firstOrNull { it.name == tag.getString("state") } ?: return null
+            } else RunState.ALLOCATED
+            val players = tag.decodePlayerIds("active_players") ?: linkedSetOf()
+            val pendingPlayers = tag.decodePlayerIds("pending_players") ?: linkedSetOf()
+            val participants = tag.decodePlayerIds("participants") ?: (players + pendingPlayers).toCollection(linkedSetOf())
+            val disqualifiedPlayers = tag.decodePlayerIds("disqualified_players") ?: linkedSetOf()
+            val returnOnlyPlayers = tag.decodePlayerIds("return_only_players") ?: linkedSetOf()
+            require(pendingPlayers.containsAll(returnOnlyPlayers) && returnOnlyPlayers.none { it in players }) {
+                "Return-only Font assignment is not exclusively pending"
             }
-            val originLevelKey = parseLevelKey(tag.getString("origin_level_key"))
-            val players = decodeUuids(tag.getCompound("active_players"))
-            val pendingPlayers = decodeUuids(tag.getCompound("pending_players"))
-            val participants = decodeUuids(tag.getCompound("participants")).ifEmpty {
-                LinkedHashSet<UUID>().also { it.addAll(players); it.addAll(pendingPlayers) }
-            }
-            val survivors = decodeUuids(tag.getCompound("survivors")).ifEmpty {
-                LinkedHashSet<UUID>().also { it.addAll(participants) }
-            }
-            val disqualifiedPlayers = decodeUuids(tag.getCompound("disqualified_players"))
+            val survivors = tag.decodePlayerIds("survivors") ?: LinkedHashSet(participants - disqualifiedPlayers - returnOnlyPlayers)
 
             return RunRecord(
                 id = id,
                 instanceId = instanceId,
                 obeliskId = obeliskId,
                 definitionId = definitionId,
-                instanceTemplateId = if (tag.contains("instance_template_id")) tag.getString("instance_template_id") else definitionId,
-                originLevelKey = originLevelKey,
-                originObeliskPos = if (tag.contains("origin_obelisk_pos")) decodeBlockPos(tag.getCompound("origin_obelisk_pos")) else null,
-                backendLevelKey = parseLevelKey(tag.getString("backend_level_key")),
-                backendSiteCenter = if (tag.contains("backend_site_center")) decodeBlockPos(tag.getCompound("backend_site_center")) else null,
-                backendSiteBounds = if (tag.contains("backend_site_bounds")) decodeBounds(tag.getCompound("backend_site_bounds")) else null,
-                spawnPos = if (tag.contains("spawn_pos")) decodeBlockPos(tag.getCompound("spawn_pos")) else null,
+                instanceTemplateId = instanceTemplateId,
+                originLevelKey = tag.optionalLevelKey("origin_level_key"),
+                originObeliskPos = tag.optionalBlockPos("origin_obelisk_pos"),
+                backendLevelKey = tag.optionalLevelKey("backend_level_key"),
+                backendSiteCenter = tag.optionalBlockPos("backend_site_center"),
+                backendSiteBounds = tag.optionalSiteBounds("backend_site_bounds"),
+                spawnPos = tag.optionalBlockPos("spawn_pos"),
                 createdGameTime = tag.getLong("created_game_time"),
                 updatedGameTime = tag.getLong("updated_game_time"),
                 activePlayers = players,
@@ -126,7 +155,9 @@ data class RunRecord(
                 totalDamageDealt = if (tag.contains("total_damage_dealt")) tag.getFloat("total_damage_dealt") else 0f,
                 ticksElapsed = tag.getLong("ticks_elapsed"),
                 rewardsGranted = tag.contains("rewards_granted") && tag.getBoolean("rewards_granted"),
-                state = runCatching { RunState.valueOf(tag.getString("state")) }.getOrDefault(RunState.ALLOCATED)
+                state = state,
+                reportReturnOnClose = state == RunState.FINISHING && tag.getBoolean("report_return_on_close"),
+                returnOnlyPlayers = returnOnlyPlayers
             )
         }
 
@@ -142,8 +173,6 @@ data class RunRecord(
             putInt("z", pos.z)
         }
 
-        private fun decodeBlockPos(tag: CompoundTag): BlockPos = BlockPos(tag.getInt("x"), tag.getInt("y"), tag.getInt("z"))
-
         private fun encodeBounds(bounds: com.goodcontent.timedexpeditions.runtime.backend.SiteBounds): CompoundTag = CompoundTag().apply {
             putInt("min_x", bounds.minX)
             putInt("min_y", bounds.minY)
@@ -153,30 +182,24 @@ data class RunRecord(
             putInt("max_z", bounds.maxZ)
         }
 
-        private fun decodeBounds(tag: CompoundTag): com.goodcontent.timedexpeditions.runtime.backend.SiteBounds {
-            return com.goodcontent.timedexpeditions.runtime.backend.SiteBounds(
-                minX = tag.getInt("min_x"),
-                minY = tag.getInt("min_y"),
-                minZ = tag.getInt("min_z"),
-                maxX = tag.getInt("max_x"),
-                maxY = tag.getInt("max_y"),
-                maxZ = tag.getInt("max_z")
-            )
-        }
-
-        private fun decodeUuids(tag: CompoundTag): LinkedHashSet<UUID> {
+        private fun CompoundTag.decodePlayerIds(field: String): LinkedHashSet<UUID>? {
+            if (!contains(field)) return null
+            require(contains(field, Tag.TAG_COMPOUND.toInt())) { "Invalid $field compound" }
+            val players = getCompound(field)
             val values = linkedSetOf<UUID>()
-            tag.allKeys
-                .sortedBy { it.toIntOrNull() ?: Int.MAX_VALUE }
-                .mapNotNullTo(values) { key -> parseUuid(tag.getString(key)) }
+            for (key in players.allKeys.sortedBy { it.toIntOrNull() ?: Int.MAX_VALUE }) {
+                val id = requireNotNull(parseUuid(players.getString(key))) { "Invalid $field player ID at $key" }
+                require(values.add(id)) { "Duplicate $field player ID $id" }
+            }
             return values
         }
 
-        private fun parseLevelKey(raw: String): ResourceKey<Level>? {
-            if (raw.isBlank()) {
-                return null
+        private fun CompoundTag.optionalLevelKey(field: String): ResourceKey<Level>? {
+            if (!contains(field)) return null
+            val raw = getString(field)
+            val location = requireNotNull(ResourceLocation.tryParse(raw)?.takeIf { raw.isNotBlank() && it.path.isNotBlank() }) {
+                "Invalid $field dimension"
             }
-            val location = runCatching { ResourceLocation(raw) }.getOrNull() ?: return null
             return ResourceKey.create(net.minecraft.core.registries.Registries.DIMENSION, location)
         }
 

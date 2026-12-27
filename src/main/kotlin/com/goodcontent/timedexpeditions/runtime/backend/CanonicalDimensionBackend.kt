@@ -5,7 +5,6 @@ import com.goodcontent.timedexpeditions.data.ObeliskDataManager
 import com.goodcontent.timedexpeditions.data.ObeliskDefinition
 import com.goodcontent.timedexpeditions.registry.ModBlocks
 import com.goodcontent.timedexpeditions.runtime.player.FontTravelAuthorization
-import com.goodcontent.timedexpeditions.runtime.player.FontCompanions
 import com.goodcontent.timedexpeditions.runtime.run.RunRegistry
 import net.minecraft.core.BlockPos
 import net.minecraft.core.registries.BuiltInRegistries
@@ -14,12 +13,10 @@ import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.MinecraftServer
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
-import net.minecraft.world.entity.Mob
 import net.minecraft.world.level.Level
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.sounds.SoundEvents
 import net.minecraft.sounds.SoundSource
-import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
 import java.util.UUID
 import kotlin.math.max
@@ -28,7 +25,8 @@ import kotlin.math.roundToInt
 object CanonicalDimensionBackend : RunWorldBackend {
     private const val SPAWN_CLEARANCE = 3
     private const val MAX_SAVED_SITES = 256
-    private val playerBindings = linkedMapOf<UUID, UUID>()
+    private data class EnteredSite(val siteId: UUID, val runId: UUID)
+    private val playerBindings = linkedMapOf<UUID, EnteredSite>()
     private val configCache = linkedMapOf<String, BackendConfig>()
 
     override fun validateTemplate(server: MinecraftServer, templateId: String): String? {
@@ -55,7 +53,7 @@ object CanonicalDimensionBackend : RunWorldBackend {
         val mapped = mapOriginToTarget(config, templateId, originObeliskPos ?: BlockPos.ZERO)
         val provisionalCenter = BlockPos(mapped.x, emergencySpawnY(level), mapped.z)
         val now = gameTime(server)
-        val existing = reusableSite(data, templateId, originLevelKey, originObeliskPos)
+        val existing = reusableSite(data, templateId, targetKey, originLevelKey, originObeliskPos)
         if (existing == null) {
             data.pruneInactive(MAX_SAVED_SITES - 1)
         }
@@ -84,84 +82,100 @@ object CanonicalDimensionBackend : RunWorldBackend {
             record.siteBounds = boundsFor(provisionalCenter, level, config)
         }
 
+        val prepared = record.issuePreparedReservation()
         if (existing == null) {
             data.upsert(record)
         } else {
             markSiteDirty(server, immediate = true)
         }
-        return PreparedSiteResult.Accepted(record.preparedHandle())
+        return PreparedSiteResult.Accepted(prepared)
     }
 
     override fun pollPreparedSite(server: MinecraftServer, handle: PreparedSiteHandle): PreparedSiteStatus {
-        val record = site(server, handle.siteId) ?: return PreparedSiteStatus.Failed("site record is missing")
+        val record = site(server, handle.siteId)?.takeIf { it.ownsPreparedReservation(handle) }
+            ?: return PreparedSiteStatus.Failed("prepared site reservation is no longer valid")
         return PreparedSiteStatus.Ready(record.spawnPos ?: BlockPos.ZERO)
     }
 
     override fun activateRun(server: MinecraftServer, handle: PreparedSiteHandle, runId: UUID, ownerId: UUID?): ActiveSiteResult {
         val record = site(server, handle.siteId) ?: return ActiveSiteResult.Rejected("site record is missing")
-        record.state = SiteState.ACTIVE
-        record.runId = runId
-        record.ownerId = ownerId
-        record.updatedGameTime = gameTime(server)
+        val active = record.activate(handle, runId, ownerId, gameTime(server))
+            ?: return ActiveSiteResult.Rejected("prepared site reservation is no longer valid")
         markSiteDirty(server, immediate = true)
-        return ActiveSiteResult.Accepted(record.activeHandle() ?: return ActiveSiteResult.Rejected("site did not activate"), record.spawnPos ?: BlockPos.ZERO)
+        return ActiveSiteResult.Accepted(active, active.spawnPos ?: BlockPos.ZERO)
     }
 
     override fun enterPlayer(player: ServerPlayer, handle: ActiveSiteHandle): EnterRunResult {
-        val record = site(player.server, handle.siteId) ?: return EnterRunResult.Rejected("site record is missing")
+        val record = site(player.server, handle.siteId)?.takeIf { it.ownsActiveRun(handle) }
+            ?: return EnterRunResult.Rejected("run no longer owns the site")
         val level = player.server.getLevel(record.backendLevelKey)
             ?: return EnterRunResult.Rejected("target dimension ${record.backendLevelKey.location()} is not loaded")
-        val spawn = resolveArrival(level, record, configFor(record.templateId))
-            ?: return EnterRunResult.Rejected("no safe first Aether arrival retains sufficient native terrain")
-        val landing = normalizedArrivalTeleportPos(level, spawn)
+        val cached = record.spawnPos
+        val spawn = if (cached != null) {
+            if (!validCachedSeal(level, cached)) return EnterRunResult.Rejected("recorded arrival seal is no longer usable")
+            cached
+        } else {
+            resolveFirstArrival(level, record, configFor(record.templateId))
+                ?: return EnterRunResult.Rejected("no safe first arrival is available")
+        }
+        val landing = if (cached != null) spawn else normalizedArrivalTeleportPos(level, spawn)
+        val target = Vec3.atBottomCenterOf(landing)
+        if (!placementFits(level, landing) || level.getBlockCollisions(player, player.boundingBox.move(target.subtract(player.position()))).iterator().hasNext()) {
+            return EnterRunResult.Rejected("arrival landing is obstructed or outside the world")
+        }
         record.updatedGameTime = gameTime(player.server)
         FontTravelAuthorization.authorize(player, level.dimension()) {
-            player.teleportTo(level, landing.x + 0.5, landing.y.toDouble(), landing.z + 0.5, player.yRot, player.xRot)
+            player.teleportTo(level, target.x, target.y, target.z, player.yRot, player.xRot)
+        }
+        if (player.serverLevel() !== level || player.position().distanceToSqr(target) > 0.001) {
+            return EnterRunResult.Rejected("transport did not reach the configured arrival")
         }
         playEntrySounds(level, spawn)
-        playerBindings[player.uuid] = record.siteId
+        playerBindings[player.uuid] = EnteredSite(record.siteId, handle.runId)
         return EnterRunResult.Entered
     }
 
     override fun returnPlayer(player: ServerPlayer): ReturnRunResult {
-        val siteId = playerBindings[player.uuid]
-            ?: RunRegistry.getRun(player.uuid)?.let { RunRegistry.get(it.runId)?.instanceId }
-            ?: siteForPlayer(player)?.siteId
-            ?: return ReturnRunResult.NotBound
-        val record = site(player.server, siteId) ?: return ReturnRunResult.Rejected("site record is missing")
-        val originLevelKey = record.originLevelKey ?: return ReturnRunResult.Rejected("origin level is missing")
-        val originPos = record.originObeliskPos ?: return ReturnRunResult.Rejected("origin anchor is missing")
+        val savedRun = RunRegistry.getRun(player.uuid)?.let { RunRegistry.get(it.runId) }
+        val transientSite = if (savedRun == null) {
+            val entered = playerBindings[player.uuid] ?: return ReturnRunResult.NotBound
+            site(player.server, entered.siteId)?.takeIf { it.runId == entered.runId && it.state == SiteState.ACTIVE }
+                ?: return ReturnRunResult.Rejected("entered site no longer belongs to the Font run")
+        } else null
+        val originLevelKey = (savedRun?.originLevelKey ?: transientSite?.originLevelKey)
+            ?: return ReturnRunResult.Rejected("origin level is missing")
+        val originPos = (savedRun?.originObeliskPos ?: transientSite?.originObeliskPos)
+            ?: return ReturnRunResult.Rejected("origin anchor is missing")
         val originLevel = player.server.getLevel(originLevelKey)
             ?: return ReturnRunResult.Rejected("origin level ${originLevelKey.location()} is not loaded")
-        val x = originPos.x + 0.5
-        val y = originPos.y + 1.0
-        val z = originPos.z + 0.5
+        val feet = originPos.above()
+        if (!originLevel.isInWorldBounds(originPos) || !originLevel.isInWorldBounds(feet.above()) ||
+            !originLevel.worldBorder.isWithinBounds(feet)) {
+            return ReturnRunResult.Rejected("origin anchor is outside the world")
+        }
+        val target = Vec3.atBottomCenterOf(feet)
+        if (originLevel.getBlockState(originPos).getCollisionShape(originLevel, originPos).isEmpty ||
+            originLevel.getBlockCollisions(player, player.boundingBox.move(target.subtract(player.position()))).iterator().hasNext()) {
+            return ReturnRunResult.Rejected("origin landing is obstructed or has no support")
+        }
+        FontTravelAuthorization.authorize(player, originLevel.dimension()) {
+            player.teleportTo(originLevel, target.x, target.y, target.z, player.yRot, player.xRot)
+        }
+        if (player.serverLevel() !== originLevel || player.position().distanceToSqr(target) > 0.001) {
+            return ReturnRunResult.Rejected("transport did not reach the recorded origin")
+        }
         player.fallDistance = 0.0f
         player.setDeltaMovement(Vec3.ZERO)
-        FontTravelAuthorization.authorize(player, originLevel.dimension()) {
-            player.teleportTo(originLevel, x, y, z, player.yRot, player.xRot)
-        }
-        player.moveTo(x, y, z, player.yRot, player.xRot)
-        player.connection.resetPosition()
-        player.fallDistance = 0.0f
-        playReturnSounds(originLevel, BlockPos.containing(x, y, z))
+        playReturnSounds(originLevel, feet)
         playerBindings.remove(player.uuid)
         return ReturnRunResult.Returned
     }
 
     override fun destroyRun(server: MinecraftServer, handle: ActiveSiteHandle, reason: String) {
         val record = site(server, handle.siteId) ?: return
-        if (!AetherArrivalTerrainPolicy.requiresFirstArrivalCensus(
-                record.backendLevelKey.location().toString(), record.spawnPos != null)) {
-            server.getLevel(record.backendLevelKey)?.let { level ->
-                despawnRunMobs(level, record)
-            }
-        }
-        playerBindings.entries.removeIf { (_, siteId) -> siteId == record.siteId }
-        record.state = SiteState.PREPARED
-        record.runId = null
-        record.ownerId = null
-        record.updatedGameTime = gameTime(server)
+        if (!record.retire(handle, gameTime(server))) return
+        // Canonical expeditions live in shared dimensions. They do not own ambient mobs.
+        playerBindings.entries.removeIf { (_, entered) -> entered == EnteredSite(record.siteId, handle.runId) }
         markSiteDirty(server, immediate = true)
     }
 
@@ -176,7 +190,8 @@ object CanonicalDimensionBackend : RunWorldBackend {
     }
 
     override fun describeProgress(server: MinecraftServer, handle: PreparedSiteHandle): String {
-        val record = site(server, handle.siteId) ?: return "missing"
+        val record = site(server, handle.siteId)?.takeIf { it.ownsPreparedReservation(handle) }
+            ?: return "prepared site reservation is no longer valid"
         return "ready target=${record.backendLevelKey.location()} arrival=${record.spawnPos ?: record.siteCenter}"
     }
 
@@ -189,30 +204,38 @@ object CanonicalDimensionBackend : RunWorldBackend {
     private fun reusableSite(
         data: RunSiteSavedData,
         templateId: String,
+        targetKey: ResourceKey<Level>,
         originLevelKey: ResourceKey<Level>?,
         originObeliskPos: BlockPos?
     ): RunSiteRecord? {
         return data.find {
             it.templateId == templateId &&
+                it.backendLevelKey == targetKey &&
                 it.originLevelKey == originLevelKey &&
                 it.originObeliskPos == originObeliskPos &&
                 it.state != SiteState.ACTIVE
         }
     }
 
-    private fun resolveArrival(level: ServerLevel, record: RunSiteRecord, config: BackendConfig): BlockPos? {
-        val resolvedFloor = if (record.spawnPos != null) {
-            record.spawnPos!!.below(2)
+    private fun validCachedSeal(level: ServerLevel, spawn: BlockPos): Boolean =
+        placementFits(level, spawn) && level.getBlockState(spawn.below()).`is`(ModBlocks.RETURN_FONT.get())
+
+    private fun placementFits(level: ServerLevel, feet: BlockPos): Boolean =
+        level.isInWorldBounds(feet.below()) && level.isInWorldBounds(feet.above()) &&
+            level.worldBorder.isWithinBounds(feet)
+
+    private fun resolveFirstArrival(level: ServerLevel, record: RunSiteRecord, config: BackendConfig): BlockPos? {
+        val desired = record.siteCenter
+        if (!level.worldBorder.isWithinBounds(desired)) return null
+        val resolvedFloor = if (AetherArrivalTerrainPolicy.requiresFirstArrivalCensus(
+                record.backendLevelKey.location().toString(), false)) {
+            findAetherFloor(level, desired.x, desired.z, config.spawnSearchRadius) ?: return null
         } else {
-            val desired = record.siteCenter
-            if (AetherArrivalTerrainPolicy.requiresFirstArrivalCensus(
-                    record.backendLevelKey.location().toString(), false)) {
-                findAetherFloor(level, desired.x, desired.z, config.spawnSearchRadius) ?: return null
-            } else {
-                findSafeFloor(level, desired.x, desired.z, config.spawnSearchRadius)
-                    ?: BlockPos(desired.x, emergencySpawnY(level) - 1, desired.z)
-            }
+            findSafeFloor(level, desired.x, desired.z, config.spawnSearchRadius)
+                ?: BlockPos(desired.x, emergencySpawnY(level) - 1, desired.z)
         }
+        if (!level.isInWorldBounds(resolvedFloor.above(ArrivalSiteLayout.CLEARANCE_HEIGHT + 1)) ||
+            ArrivalSiteLayout.floorOffsets().any { !level.worldBorder.isWithinBounds(resolvedFloor.offset(it)) }) return null
         ensureArrivalAnchor(level, resolvedFloor)
         val spawn = resolvedFloor.above(2).immutable()
         record.spawnPos = spawn
@@ -398,20 +421,6 @@ object CanonicalDimensionBackend : RunWorldBackend {
         return max(level.minBuildHeight + 80, 72).coerceAtMost(level.maxBuildHeight - 4)
     }
 
-    private fun despawnRunMobs(level: ServerLevel, record: RunSiteRecord) {
-        level.getEntitiesOfClass(
-            Mob::class.java,
-            AABB(
-                record.siteBounds.minX.toDouble(),
-                record.siteBounds.minY.toDouble(),
-                record.siteBounds.minZ.toDouble(),
-                record.siteBounds.maxX.toDouble(),
-                record.siteBounds.maxY.toDouble(),
-                record.siteBounds.maxZ.toDouble()
-            )
-        ).filterNot(FontCompanions::shouldPreserveOnRunClose).forEach(Mob::discard)
-    }
-
     private fun boundsFor(center: BlockPos, level: ServerLevel, config: BackendConfig): SiteBounds {
         return SiteBounds(
             minX = center.x - config.runRadius,
@@ -425,14 +434,6 @@ object CanonicalDimensionBackend : RunWorldBackend {
 
     private fun site(server: MinecraftServer, siteId: UUID): RunSiteRecord? {
         return RunSiteSavedData.get(server).get(siteId)
-    }
-
-    private fun siteForPlayer(player: ServerPlayer): RunSiteRecord? {
-        return RunSiteSavedData.get(player.server).find {
-            it.state == SiteState.ACTIVE &&
-                it.backendLevelKey == player.serverLevel().dimension() &&
-                it.siteBounds.contains(player.blockPosition())
-        }
     }
 
     private fun markSiteDirty(server: MinecraftServer, @Suppress("UNUSED_PARAMETER") immediate: Boolean = false) {

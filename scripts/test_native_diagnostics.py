@@ -1,9 +1,56 @@
 import hashlib
 import io
 import json
+import struct
 import zipfile
 import unittest
 import check_native_diagnostics as d
+
+
+# Independent historical pins, before the provider's namespace and handler rename.
+HISTORICAL_COMPAT_CLASSES = {
+    'tconstruct.PartBuilderBlockEntityMixin': '167ed1a4c24560cc35b4e7b4d370aa92b98212dd0dc8f7999921575117bb1e9a',
+    'tconstruct.PartBuilderContainerWrapperMixin': '35878ff70f15800b6de1b5ae07c58f06d886f7d316823a24e88ed331f929d426',
+    'tconstruct.PartBuilderPatternSlotPlacementMixin': 'e9e0006c03c87c0ae29372640b3e58bb06f169fac7269e5a750d333383226f27',
+    'dynamictrees.NormalSeasonManagerMixin': '5805ee0fe52f752c26c2ec48e9a1f0828d837fe706daa0d08241050e7dc36f13',
+    'ambientsounds.AmbientSoundEngineMixin': '0418bfd4b04eb8004eb66c70b382e10c7a06d84af372c3d3366c82b289be0489',
+    'tconstruct.PartBuilderPatternSlotBackgroundMixin': 'f37024baa836eb38caf4ded7d389fd460b6103e17a8609643ad27d328ade2989',
+    'weather2.FogAdjusterMixin': '74e16667f32e87273f500e4e014b095759f0163156534480f809c19dc33286b3',
+}
+
+
+def reverse_compat_rename_for_test(class_bytes):
+    """Change only the two known ASCII prefixes inside class-file CONSTANT_Utf8 entries."""
+    stream = io.BytesIO(class_bytes)
+
+    def exact(size):
+        payload = stream.read(size)
+        if len(payload) != size:
+            raise ValueError('truncated constant pool in provider regression fixture')
+        return payload
+
+    header = exact(10)
+    if header[:4] != b'\xca\xfe\xba\xbe':
+        raise ValueError('invalid class-file magic in provider regression fixture')
+    output = bytearray(header)
+    slots = struct.unpack('>H', header[8:10])[0]
+    widths = {3: 4, 4: 4, 5: 8, 6: 8, 7: 2, 8: 2, 9: 4, 10: 4, 11: 4,
+              12: 4, 15: 3, 16: 2, 17: 4, 18: 4, 19: 2, 20: 2}
+    index = 1
+    while index < slots:
+        tag, = exact(1)
+        output.append(tag)
+        if tag == 1:
+            length, = struct.unpack('>H', exact(2))
+            value = exact(length).replace(b'com/goodcontent/crossmodfixes/', b'com/bettercontent/bettercompatfixes/')
+            value = value.replace(b'cross_mod_fixes$', b'better_compat_fixes$')
+            output.extend(struct.pack('>H', len(value)))
+            output.extend(value)
+        else:
+            output.extend(exact(widths[tag]))
+        index += 2 if tag in (5, 6) else 1
+    output.extend(stream.read())
+    return bytes(output)
 
 
 def record(message, logger='mixin/', level='WARN', thread='main'):
@@ -21,6 +68,20 @@ class NativeDiagnosticsTest(unittest.TestCase):
         d.validate_inputs()
         with self.assertRaises(ValueError):
             d.check_hash(b'changed native class', '0' * 64)
+
+    def test_compat_provider_pin_update_is_only_the_reviewed_constant_pool_rename(self):
+        current_classes = {mixin: digest for _, mixin, digest in d.TARGETS.values()}
+        self.assertEqual(HISTORICAL_COMPAT_CLASSES.keys(), current_classes.keys())
+        with zipfile.ZipFile(d.provider('cross-mod-fixes-and-tweaks', 'cross-mod-fixes-and-tweaks-0.1.9.jar')) as jar:
+            for mixin, prior_digest in HISTORICAL_COMPAT_CLASSES.items():
+                with self.subTest(mixin=mixin):
+                    path = 'com/goodcontent/crossmodfixes/mixin/' + mixin.replace('.', '/') + '.class'
+                    current_bytes = d.read_entry(jar, path)
+                    self.assertEqual(current_classes[mixin], hashlib.sha256(current_bytes).hexdigest())
+                    prior_bytes = reverse_compat_rename_for_test(current_bytes)
+                    self.assertEqual(prior_digest, hashlib.sha256(prior_bytes).hexdigest())
+                    with self.assertRaisesRegex(ValueError, 'sha256 mismatch'):
+                        d.check_hash(prior_bytes, current_classes[mixin])
 
     def test_exact_optional_targets_language_metadata_and_union_inputs(self):
         self.metadata['dist'] = 'CLIENT'

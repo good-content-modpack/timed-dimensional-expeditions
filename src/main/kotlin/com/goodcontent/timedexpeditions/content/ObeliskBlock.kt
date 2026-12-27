@@ -85,8 +85,10 @@ class ObeliskBlock(
     override fun newBlockEntity(pos: BlockPos, state: BlockState): BlockEntity = ObeliskBlockEntity(pos, state)
 
     override fun onRemove(state: BlockState, level: Level, pos: BlockPos, newState: BlockState, moving: Boolean) {
-        if (state.block !== newState.block && level is net.minecraft.server.level.ServerLevel) {
+        if (state.block !== newState.block && level is ServerLevel) {
             val obelisk = level.getBlockEntity(pos) as? ObeliskBlockEntity
+            // A mover owns the block entity payload. Ordinary replacement/breakage does not.
+            if (!moving) obelisk?.dropStoredItems(level)
             if (obelisk?.isNaturallyGenerated == true) {
                 FontLocationSavedData.get(level.server).unregister(level.dimension(), pos)
             }
@@ -117,17 +119,13 @@ class ObeliskBlock(
         hit: BlockHitResult
     ): InteractionResult {
         if (level.isClientSide) return InteractionResult.SUCCESS
+        val serverLevel = level as? ServerLevel ?: return InteractionResult.PASS
         val serverPlayer = player as? ServerPlayer ?: return InteractionResult.PASS
         val held = player.getItemInHand(hand)
 
         if (returnOnly) {
             if (!held.isEmpty || player.isShiftKeyDown) return InteractionResult.PASS
-            val result = RunRegistry.drinkReturnFont(serverPlayer)
-            if (result.startsWith("Drinking")) {
-                serverPlayer.swing(hand, true)
-                level.playSound(null, pos, SoundEvents.HONEY_DRINK, SoundSource.BLOCKS, 0.7f, 0.75f)
-            }
-            return InteractionResult.CONSUME
+            return useAsEmptyHand(serverLevel, pos, serverPlayer, hand)
         }
 
         val obelisk = level.getBlockEntity(pos) as? ObeliskBlockEntity ?: return InteractionResult.PASS
@@ -141,18 +139,32 @@ class ObeliskBlock(
             }
         }
 
-        if (!held.isEmpty) {
-            return InteractionResult.PASS
-        }
+        if (!held.isEmpty) return InteractionResult.PASS
+        return activateFont(serverLevel, pos, serverPlayer, hand, obelisk)
+    }
 
-        val result = RunRegistry.activateObelisk(serverPlayer, obelisk, pos)
-        if (result != null) {
-            if (result.startsWith("Drinking")) {
-                serverPlayer.swing(hand, true)
-                level.playSound(null, pos, SoundEvents.HONEY_DRINK, SoundSource.BLOCKS, 0.7f, 0.75f)
-            }
+    /** The debug harness simulates the empty-hand action without modifying real player input. */
+    internal fun useAsEmptyHand(level: ServerLevel, pos: BlockPos, player: ServerPlayer, hand: InteractionHand): InteractionResult {
+        if (!returnOnly) {
+            val obelisk = level.getBlockEntity(pos) as? ObeliskBlockEntity ?: return InteractionResult.PASS
+            return activateFont(level, pos, player, hand, obelisk)
         }
+        playDrinkingFeedback(level, pos, player, hand, RunRegistry.drinkReturnFont(player))
         return InteractionResult.CONSUME
+    }
+
+    private fun activateFont(level: ServerLevel, pos: BlockPos, player: ServerPlayer, hand: InteractionHand,
+                             obelisk: ObeliskBlockEntity): InteractionResult {
+        playDrinkingFeedback(level, pos, player, hand, RunRegistry.activateObelisk(player, obelisk, pos))
+        return InteractionResult.CONSUME
+    }
+
+    private fun playDrinkingFeedback(level: ServerLevel, pos: BlockPos, player: ServerPlayer, hand: InteractionHand,
+                                     result: String?) {
+        if (result?.startsWith("Drinking") == true) {
+            player.swing(hand, true)
+            level.playSound(null, pos, SoundEvents.HONEY_DRINK, SoundSource.BLOCKS, 0.7f, 0.75f)
+        }
     }
 
     override fun animateTick(state: BlockState, level: Level, pos: BlockPos, random: RandomSource) {

@@ -47,10 +47,7 @@ internal object FontEventContextResolver {
     private fun definitionLocation(raw: String): ResourceLocation? {
         val normalized = raw.trim()
         if (normalized.isEmpty()) return null
-        return if (':' in normalized) {
-            runCatching { ResourceLocation(normalized) }.getOrNull()
-        } else {
-            ResourceLocation(MOD_ID, normalized)
-        }
+        return ResourceLocation.tryParse(if (':' in normalized) normalized else "$MOD_ID:$normalized")
+            ?.takeIf { it.path.isNotBlank() }
     }
 }

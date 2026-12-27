@@ -107,6 +107,55 @@ class RunRecordSerializationTest {
     }
 
     @Test
+    fun closingRunPreservesPendingReturnsAcrossSaveAndRestart() {
+        val online = java.util.UUID.randomUUID()
+        val offline = java.util.UUID.randomUUID()
+        val run = RunRecord(java.util.UUID.randomUUID(), java.util.UUID.randomUUID(), java.util.UUID.randomUUID(),
+            "end", "end", originObeliskPos = BlockPos(1, 70, 2), activePlayers = linkedSetOf(online),
+            pendingPlayers = linkedSetOf(offline), participants = linkedSetOf(online, offline), state = RunState.ACTIVE)
+        run.beginClosing(reportReturn = true)
+        val restored = assertNotNull(RunRecord.fromTag(run.toTag())).restoredDormantCopy()
+        assertEquals(RunState.FINISHING, restored.state)
+        assertEquals(setOf(online, offline), restored.pendingPlayers)
+        assertTrue(restored.activePlayers.isEmpty())
+        assertTrue(restored.survivors.isEmpty(), "An explicitly empty survivor set must not be inferred from participants")
+        assertTrue(restored.reportReturnOnClose)
+        assertEquals(run.originObeliskPos, restored.originObeliskPos)
+    }
+
+    @Test
+    fun unpaidArrivalsRemainReturnOnlyAfterRestartWithoutChangingThePaidParty() {
+        val paid = java.util.UUID.randomUUID()
+        val unpaid = java.util.UUID.randomUUID()
+        val run = RunRecord(java.util.UUID.randomUUID(), java.util.UUID.randomUUID(), java.util.UUID.randomUUID(),
+            "end", "end", activePlayers = linkedSetOf(paid), participants = linkedSetOf(paid),
+            survivors = linkedSetOf(paid), state = RunState.ACTIVE)
+        run.retainUnpaidArrival(unpaid)
+        assertEquals(setOf(paid), run.activePlayers)
+        assertEquals(setOf(paid), run.survivors)
+        assertEquals(setOf(paid), run.participants)
+        val saved = assertNotNull(RunRecord.fromTag(run.toTag())).restoredDormantCopy()
+        assertEquals(setOf(paid, unpaid), saved.pendingPlayers)
+        assertEquals(setOf(unpaid), saved.disqualifiedPlayers)
+        assertEquals(setOf(unpaid), saved.returnOnlyPlayers)
+        val missingPending = run.toTag().apply { remove("pending_players") }
+        assertFailsWith<IllegalArgumentException> { RunRecord.fromTag(missingPending) }
+    }
+
+    @Test
+    fun missingLegacySurvivorsExcludeDisqualifiedButExplicitEmptyIsStillEmpty() {
+        val paid = java.util.UUID.randomUUID()
+        val disqualified = java.util.UUID.randomUUID()
+        val run = RunRecord(java.util.UUID.randomUUID(), java.util.UUID.randomUUID(), java.util.UUID.randomUUID(),
+            "end", "end", participants = linkedSetOf(paid, disqualified),
+            disqualifiedPlayers = linkedSetOf(disqualified))
+        val present = run.toTag()
+        assertTrue(assertNotNull(RunRecord.fromTag(present)).survivors.isEmpty())
+        val absent = present.copy().apply { remove("survivors") }
+        assertEquals(setOf(paid), assertNotNull(RunRecord.fromTag(absent)).survivors)
+    }
+
+    @Test
     fun interruptedRunRestoresDormantWithEveryParticipantPending() {
         val activePlayer = java.util.UUID.randomUUID()
         val pendingPlayer = java.util.UUID.randomUUID()

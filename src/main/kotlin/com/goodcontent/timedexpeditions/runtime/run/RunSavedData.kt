@@ -1,5 +1,7 @@
 package com.goodcontent.timedexpeditions.runtime.run
 
+import com.goodcontent.timedexpeditions.runtime.loadOverworldData
+import com.goodcontent.timedexpeditions.runtime.requiredCompoundList
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.ListTag
 import net.minecraft.nbt.Tag
@@ -51,7 +53,7 @@ class RunSavedData private constructor(
         const val SCHEMA_VERSION = 1
 
         fun get(server: MinecraftServer): RunSavedData {
-            return server.overworld().dataStorage.computeIfAbsent(::load, ::RunSavedData, DATA_NAME)
+            return loadOverworldData(server, DATA_NAME, ::load, ::RunSavedData)
         }
 
         fun load(tag: CompoundTag): RunSavedData {
@@ -60,10 +62,10 @@ class RunSavedData private constructor(
                 "Unsupported Timed Dimensional Expeditions run schema $schema; expected $SCHEMA_VERSION. Refusing to rewrite world data."
             }
             val loaded = linkedMapOf<UUID, RunRecord>()
-            val list = tag.getList("runs", CompoundTag.TAG_COMPOUND.toInt())
+            val list = tag.requiredCompoundList("runs")
             for (index in 0 until list.size) {
-                val record = RunRecord.fromTag(list.getCompound(index)) ?: continue
-                loaded[record.id] = record
+                val record = requireNotNull(RunRecord.fromTag(list.getCompound(index))) { "Invalid run record at index $index" }
+                require(loaded.putIfAbsent(record.id, record) == null) { "Duplicate run ID ${record.id}" }
             }
             return RunSavedData(loaded)
         }

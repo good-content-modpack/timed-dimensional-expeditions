@@ -28,13 +28,8 @@ import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.InteractionHand
 import net.minecraft.world.InteractionResult
-import net.minecraft.world.item.ItemStack
 import net.minecraft.world.level.block.Block
 import net.minecraft.world.level.block.Blocks
-import net.minecraft.world.level.block.state.BlockState
-import net.minecraft.world.level.material.Fluids
-import net.minecraft.world.phys.BlockHitResult
-import net.minecraft.world.phys.Vec3
 import net.minecraftforge.event.RegisterCommandsEvent
 import net.minecraftforge.eventbus.api.SubscribeEvent
 import java.util.UUID
@@ -132,7 +127,9 @@ object ObeliskCommands {
                         var stage = "locate_spawn"
                         var pos: BlockPos? = null
                         try {
-                            val spawnPos = debugSpawnPos(player.serverLevel(), player.blockPosition())
+                            val spawnPos = checkNotNull(debugSpawnPos(player.serverLevel(), player.blockPosition())) {
+                                "harness Font has no safe loaded origin"
+                            }
                             pos = spawnPos
                             stage = "spawn_obelisk"
                             if (spawnDebugObelisk(player, template) != 1) return@executes 0
@@ -140,19 +137,12 @@ object ObeliskCommands {
                             check(player.serverLevel().getBlockEntity(spawnPos) is ObeliskBlockEntity) {
                                 "harness Font block entity missing at $spawnPos"
                             }
-                            stage = "validate_player_input"
-                            // Native Font round trips leave held/sneak state client-controlled
-                            // across dimension changes. Normalize it before simulating use.
-                            player.stopUsingItem()
-                            player.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY)
-                            player.setShiftKeyDown(false)
                             val level = player.serverLevel()
-                            val state = level.getBlockState(spawnPos)
+                            val block = level.getBlockState(spawnPos).block
                             stage = "validate_block_state"
-                            check(state.block === ModBlocks.OBELISK.get()) { "harness Font block missing at $spawnPos" }
+                            check(block === ModBlocks.OBELISK.get() && block is ObeliskBlock) { "harness Font block missing at $spawnPos" }
                             stage = "activate_obelisk"
-                            val result = state.use(level, player, InteractionHand.MAIN_HAND,
-                                BlockHitResult(Vec3.atCenterOf(spawnPos), Direction.UP, spawnPos, false))
+                            val result = block.useAsEmptyHand(level, spawnPos, player, InteractionHand.MAIN_HAND)
                             stage = "validate_interaction"
                             check(result == InteractionResult.CONSUME || result == InteractionResult.SUCCESS) {
                                 "harness Font interaction was not consumed: $result"
@@ -215,14 +205,12 @@ object ObeliskCommands {
                         player.gameProfile.name, player.blockPosition(), sealPos)
                     player.teleportTo(sealPos.x + 0.5, sealPos.y + 1.0, sealPos.z + 0.5)
                 }
-                val state = level.getBlockState(sealPos)
+                val block = level.getBlockState(sealPos).block
+                check(block === ModBlocks.RETURN_FONT.get() && block is ObeliskBlock) { "harness return Font missing at $sealPos" }
                 logger.info("BC_FONT_HARNESS_RETURN_INPUT player={} held={} sneaking={}",
                     player.gameProfile.name, player.mainHandItem, player.isShiftKeyDown)
-                player.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY)
-                player.setShiftKeyDown(false)
                 logger.info("BC_FONT_HARNESS_RETURN_INTERACT player={} seal={}", player.gameProfile.name, sealPos)
-                val result = state.use(level, player, InteractionHand.MAIN_HAND,
-                    BlockHitResult(Vec3.atCenterOf(sealPos), Direction.UP, sealPos, false))
+                val result = block.useAsEmptyHand(level, sealPos, player, InteractionHand.MAIN_HAND)
                 logger.info("BC_FONT_HARNESS_RETURN_RESULT player={} result={} dimension={} active_run={}",
                     player.gameProfile.name, result, player.serverLevel().dimension().location(), RunRegistry.getRun(player.uuid)?.runId)
                 check(result == InteractionResult.CONSUME || result == InteractionResult.SUCCESS) {
@@ -482,80 +470,55 @@ object ObeliskCommands {
             ?: return 0
 
         val level = player.serverLevel()
-        val pos = debugSpawnPos(level, player.blockPosition())
-        if (!placeObelisk(level, pos)) {
+        val pos = debugSpawnPos(level, player.blockPosition()) ?: run {
+            player.sendSystemMessage(Component.literal("Debug Font requires a safe, loaded column with four clear blocks above solid ground."))
+            return 0
+        }
+        val original = level.getBlockState(pos)
+        val state = ModBlocks.OBELISK.get().defaultBlockState().setValue(ObeliskBlock.BOUND, true)
+            .setValue(ObeliskBlock.WATERLOGGED, DebugFontPlacement.isPlainWater(original))
+        val placed = try {
+            DebugFontPlacement.install(original, state, { level.getBlockState(pos) },
+                { level.setBlock(pos, it, Block.UPDATE_KNOWN_SHAPE) }) {
+                val obelisk = level.getBlockEntity(pos) as? ObeliskBlockEntity ?: return@install false
+                obelisk.setTargetTemplate(template)
+                obelisk.fillToCapacity()
+                obelisk.setActiveRun(null)
+                level.getBlockEntity(pos) === obelisk
+            }
+        } catch (failure: Exception) {
+            logger.error("Could not initialize debug Font at {}", pos, failure)
+            false
+        }
+        if (!placed) {
             player.sendSystemMessage(Component.literal("Failed to place debug dimensional font at $pos"))
             return 0
         }
-
-        val obelisk = level.getBlockEntity(pos) as? ObeliskBlockEntity
-        if (obelisk == null) {
-            player.sendSystemMessage(Component.literal("Placed block but no dimensional font block entity was created"))
-            return 0
-        }
-
-        val placedState = level.getBlockState(pos)
-        if (!placedState.getValue(ObeliskBlock.BOUND)) {
-            level.setBlock(pos, placedState.setValue(ObeliskBlock.BOUND, true), Block.UPDATE_CLIENTS)
-        }
-        obelisk.setTargetTemplate(template)
-        obelisk.fillToCapacity()
-        obelisk.setActiveRun(null)
+        level.markAndNotifyBlock(pos, level.getChunkAt(pos), original, state, Block.UPDATE_ALL, 512)
         player.sendSystemMessage(Component.literal("Spawned filled $template dimensional font at $pos"))
         return 1
     }
 
-    private fun debugSpawnPos(level: ServerLevel, origin: BlockPos): BlockPos {
+    private fun debugSpawnPos(level: ServerLevel, origin: BlockPos): BlockPos? {
         val x = origin.x + 2
         val z = origin.z + 2
-        val y = topSolidY(level, x, z).coerceAtLeast(level.minBuildHeight) + 1
-        return BlockPos(x, y, z)
-    }
-
-    private fun topSolidY(level: ServerLevel, x: Int, z: Int): Int {
+        val column = level.chunkSource.getChunkNow(x shr 4, z shr 4) ?: return null
+        if (!level.worldBorder.isWithinBounds(BlockPos(x, origin.y, z))) return null
         for (y in (level.maxBuildHeight - 1) downTo level.minBuildHeight) {
-            val state = level.getBlockState(BlockPos(x, y, z))
-            if (!state.isAir && state.fluidState.isEmpty) {
-                return y
-            }
+            val floor = BlockPos(x, y, z)
+            val state = column.getBlockState(floor)
+            if (state.isAir || DebugFontPlacement.isPlainWater(state)) continue
+            // Waterlogging does not turn a built block into clearable water. The floor is
+            // never written; a non-sturdy top (including lava) is not an anchor.
+            if (!state.isFaceSturdy(level, floor, Direction.UP)) return null
+            val pos = floor.above()
+            val clearance = (0..3).map(pos::above)
+            if (clearance.any { !level.isInWorldBounds(it) || !level.worldBorder.isWithinBounds(it) }) return null
+            if (!DebugFontPlacement.canFit(clearance.map(column::getBlockState))) return null
+            if (clearance.any { column.blockEntities.containsKey(it) || column.getBlockEntityNbt(it) != null }) return null
+            return pos
         }
-        return level.minBuildHeight - 1
-    }
-
-    private fun placeObelisk(level: ServerLevel, pos: BlockPos): Boolean {
-        val floodedSite = hasWaterInColumnAbove(level, pos)
-        for (offsetY in 0..3) {
-            val clearPos = pos.above(offsetY)
-            level.setBlock(clearPos, clearanceState(level, clearPos, floodedSite), 3)
-        }
-        val state: BlockState = com.goodcontent.timedexpeditions.registry.ModBlocks.OBELISK.get().defaultBlockState()
-        return level.setBlock(pos, state, 3)
-    }
-
-    private fun clearanceState(level: ServerLevel, pos: BlockPos, floodedSite: Boolean): BlockState {
-        return if (floodedSite && hasWaterInColumnAbove(level, pos)) {
-            Blocks.WATER.defaultBlockState()
-        } else {
-            Blocks.AIR.defaultBlockState()
-        }
-    }
-
-    private fun hasWaterInColumnAbove(level: ServerLevel, pos: BlockPos): Boolean {
-        for (y in pos.y..(level.maxBuildHeight - 1)) {
-            val state = level.getBlockState(BlockPos(pos.x, y, pos.z))
-            if (isWater(state)) {
-                return true
-            }
-            if (y > pos.y && state.isAir) {
-                return false
-            }
-        }
-        return false
-    }
-
-    private fun isWater(state: BlockState): Boolean {
-        val fluidType = state.fluidState.type
-        return fluidType == Fluids.WATER || fluidType == Fluids.FLOWING_WATER
+        return null
     }
 
     private fun findLoadedDebugReturnFont(level: ServerLevel, center: BlockPos): BlockPos? {

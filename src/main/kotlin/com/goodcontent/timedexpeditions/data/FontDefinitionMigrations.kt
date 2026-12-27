@@ -3,11 +3,13 @@ package com.goodcontent.timedexpeditions.data
 import com.goodcontent.timedexpeditions.ObeliskConstants
 import com.google.gson.GsonBuilder
 import com.google.gson.JsonParser
+import java.io.Writer
+import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFileAttributeView
 import kotlin.io.path.exists
 import kotlin.io.path.inputStream
-import kotlin.io.path.outputStream
-import kotlin.io.path.writeText
 
 internal object FontDefinitionMigrations {
     private const val LEGACY_PASSIVE_CHARGE_PER_TICK = 0.25
@@ -30,11 +32,30 @@ internal object FontDefinitionMigrations {
             val migratedRate = migrateLegacyRate(id, passiveRate)
             if (migratedRate != passiveRate) {
                 definition.addProperty("passiveChargePerTick", migratedRate)
-                path.outputStream().bufferedWriter().use { it.write(gson.toJson(definition)) }
+                replaceAtomically(path) { gson.toJson(definition, it) }
             }
         }
 
-        marker.writeText("Better Dimension Fonts built-in passive Font charge defaults migrated to 10-minute refill rate.\n")
+        replaceAtomically(marker) {
+            it.write("Better Dimension Fonts built-in passive Font charge defaults migrated to 10-minute refill rate.\n")
+        }
+    }
+
+    internal fun replaceAtomically(path: Path, write: (Writer) -> Unit) {
+        val absolute = path.toAbsolutePath()
+        // Preserve an operator's existing symlink and replace its actual file beside the target.
+        val destination = if (absolute.exists()) absolute.toRealPath() else absolute
+        val temporary = Files.createTempFile(destination.parent, ".${destination.fileName}.", ".tmp")
+        try {
+            Files.newBufferedWriter(temporary).use(write)
+            Files.getFileAttributeView(destination, PosixFileAttributeView::class.java)
+                ?.takeIf { destination.exists() }
+                ?.readAttributes()?.permissions()?.let { Files.setPosixFilePermissions(temporary, it) }
+            // Do not fall back to a non-atomic overwrite if the filesystem refuses this move.
+            Files.move(temporary, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(temporary)
+        }
     }
 
     internal fun migrateLegacyRate(fontId: String, configuredRate: Double): Double =

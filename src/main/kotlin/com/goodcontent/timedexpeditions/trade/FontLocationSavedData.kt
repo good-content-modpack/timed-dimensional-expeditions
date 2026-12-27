@@ -1,6 +1,7 @@
 package com.goodcontent.timedexpeditions.trade
 
 import com.goodcontent.timedexpeditions.content.ObeliskBlockEntity
+import com.goodcontent.timedexpeditions.runtime.loadOverworldData
 import net.minecraft.core.BlockPos
 import net.minecraft.core.registries.Registries
 import net.minecraft.nbt.CompoundTag
@@ -127,7 +128,7 @@ class FontLocationSavedData private constructor(
         }
 
         fun get(server: MinecraftServer): FontLocationSavedData =
-            server.overworld().dataStorage.computeIfAbsent(::load, ::FontLocationSavedData, DATA_NAME)
+            loadOverworldData(server, DATA_NAME, ::load, ::FontLocationSavedData)
 
         fun load(tag: CompoundTag): FontLocationSavedData {
             val schema = if (tag.contains("schema", Tag.TAG_INT.toInt())) tag.getInt("schema") else 0

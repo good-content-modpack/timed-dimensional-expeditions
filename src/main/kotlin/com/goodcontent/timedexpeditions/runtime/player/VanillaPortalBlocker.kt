@@ -53,10 +53,9 @@ object VanillaPortalBlocker {
     @SubscribeEvent
     fun onEntityTravelToDimension(event: EntityTravelToDimensionEvent) {
         val player = event.entity as? ServerPlayer
+        if (player != null && FontTravelAuthorization.permits(player, event.dimension)) return
         if (event.dimension.location() in fontOnlyDimensions) {
-            if (player == null || !FontTravelAuthorization.permits(player, event.dimension)) {
-                event.isCanceled = true
-            }
+            event.isCanceled = true
             return
         }
         if (isEntityTouchingPortalSystem(event.entity)) {

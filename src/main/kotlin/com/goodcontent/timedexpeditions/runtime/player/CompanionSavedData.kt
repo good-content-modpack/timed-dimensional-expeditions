@@ -1,5 +1,6 @@
 package com.goodcontent.timedexpeditions.runtime.player
 
+import com.goodcontent.timedexpeditions.runtime.loadOverworldData
 import net.minecraft.core.BlockPos
 import net.minecraft.core.registries.Registries
 import net.minecraft.nbt.CompoundTag
@@ -61,7 +62,7 @@ class CompanionSavedData private constructor(
         private const val DATA_NAME = "timed_expeditions_companions"
 
         fun get(server: MinecraftServer): CompanionSavedData =
-            server.overworld().dataStorage.computeIfAbsent(::load, ::CompanionSavedData, DATA_NAME)
+            loadOverworldData(server, DATA_NAME, ::load, ::CompanionSavedData)
 
         fun load(tag: CompoundTag): CompanionSavedData {
             require(tag.getInt("schema") == 1) { "Unsupported Font companion data schema" }

@@ -24,14 +24,16 @@ LANGUAGES = {'javafmllanguage': 'fec026d9bcb93a85ef7a7cf841ba9221fabb8380',
              'lowcodelanguage': '7b1a33a5c123c5b422d31a7e16abf4c2b86e82cc',
              'mclanguage': '15e23258cfa355df6c6dabc96ad733e0b91ce238',
              'fmlcore': '56543aa86bffd18ada2cd3b03f96f707f549970c'}
+# Exact class bytes from the renamed Cross-Mod Fixes 0.1.9 provider. The test suite
+# independently proves the package/handler rename against the previous exact pins.
 TARGETS = {
- 'slimeknights.tconstruct.tables.block.entity.table.PartBuilderBlockEntity': ('tconstruct', 'tconstruct.PartBuilderBlockEntityMixin', '167ed1a4c24560cc35b4e7b4d370aa92b98212dd0dc8f7999921575117bb1e9a'),
- 'slimeknights.tconstruct.tables.block.entity.inventory.PartBuilderContainerWrapper': ('tconstruct', 'tconstruct.PartBuilderContainerWrapperMixin', '35878ff70f15800b6de1b5ae07c58f06d886f7d316823a24e88ed331f929d426'),
- 'slimeknights.tconstruct.tables.menu.PartBuilderContainerMenu$PatternSlot': ('tconstruct', 'tconstruct.PartBuilderPatternSlotPlacementMixin', 'e9e0006c03c87c0ae29372640b3e58bb06f169fac7269e5a750d333383226f27'),
- 'com.ferreusveritas.dynamictrees.compat.season.NormalSeasonManager': ('dynamictrees', 'dynamictrees.NormalSeasonManagerMixin', '5805ee0fe52f752c26c2ec48e9a1f0828d837fe706daa0d08241050e7dc36f13'),
- 'team.creative.ambientsounds.sound.AmbientSoundEngine': ('ambientsounds', 'ambientsounds.AmbientSoundEngineMixin', '0418bfd4b04eb8004eb66c70b382e10c7a06d84af372c3d3366c82b289be0489'),
- 'slimeknights.tconstruct.tables.client.inventory.PartBuilderScreen': ('tconstruct', 'tconstruct.PartBuilderPatternSlotBackgroundMixin', 'f37024baa836eb38caf4ded7d389fd460b6103e17a8609643ad27d328ade2989'),
- 'weather2.weathersystem.fog.FogAdjuster': ('weather2', 'weather2.FogAdjusterMixin', '74e16667f32e87273f500e4e014b095759f0163156534480f809c19dc33286b3')}
+ 'slimeknights.tconstruct.tables.block.entity.table.PartBuilderBlockEntity': ('tconstruct', 'tconstruct.PartBuilderBlockEntityMixin', 'bcb9b605154ac9e4f988678ece77b8fb9dc46deeb4e4dd6a414aa4f1ab8bd803'),
+ 'slimeknights.tconstruct.tables.block.entity.inventory.PartBuilderContainerWrapper': ('tconstruct', 'tconstruct.PartBuilderContainerWrapperMixin', '3b8654ae478f3971e767c19196e1c9cf0382794169f443c63f8d1c8cfd5ff950'),
+ 'slimeknights.tconstruct.tables.menu.PartBuilderContainerMenu$PatternSlot': ('tconstruct', 'tconstruct.PartBuilderPatternSlotPlacementMixin', '2bbf782982149d2f73927a68b7c1493abb35f3896064d215f2cffa2e22cea12d'),
+ 'com.ferreusveritas.dynamictrees.compat.season.NormalSeasonManager': ('dynamictrees', 'dynamictrees.NormalSeasonManagerMixin', '17bc355695c7bccd809d848d68a19d9c9b07e0455c3fbe5cb0eb5d31502f1e32'),
+ 'team.creative.ambientsounds.sound.AmbientSoundEngine': ('ambientsounds', 'ambientsounds.AmbientSoundEngineMixin', 'faa4182e0e77a9e27dcb98554073db84f0dc58ebfd0a1be027efd81c752decad'),
+ 'slimeknights.tconstruct.tables.client.inventory.PartBuilderScreen': ('tconstruct', 'tconstruct.PartBuilderPatternSlotBackgroundMixin', '11628e183e6c8564c50a596578aedcda31dc94256e7bc9e7669f48bb443f642b'),
+ 'weather2.weathersystem.fog.FogAdjuster': ('weather2', 'weather2.FogAdjusterMixin', '89e1167376e42495ecd5b6f56f8df70ee0e28bbe094759717cb4b25763de2def')}
 CLIENT_TARGETS = {'team.creative.ambientsounds.sound.AmbientSoundEngine',
                   'slimeknights.tconstruct.tables.client.inventory.PartBuilderScreen',
                   'weather2.weathersystem.fog.FogAdjuster'}

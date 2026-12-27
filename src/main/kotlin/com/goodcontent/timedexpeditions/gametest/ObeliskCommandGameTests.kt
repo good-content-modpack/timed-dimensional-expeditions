@@ -6,6 +6,11 @@ import net.minecraftforge.gametest.PrefixGameTestTemplate
 
 @PrefixGameTestTemplate(false)
 class ObeliskCommandGameTests {
+    @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_commands_harness", timeoutTicks = 3600)
+    fun harness_round_trip_preserves_held_input(helper: GameTestHelper) {
+        ObeliskGameTestSupport.chargedObeliskActivatesRunAndReturnsPlayer(helper, simulateHarnessInput = true)
+    }
+
     @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_commands_spawn", timeoutTicks = 500)
     fun debug_spawn_command_creates_charged_obelisk(helper: GameTestHelper) {
         ObeliskGameTestSupport.commandDebugSpawnCreatesChargedObelisk(helper)
