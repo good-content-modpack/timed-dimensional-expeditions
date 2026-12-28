@@ -1,6 +1,7 @@
 package com.goodcontent.timedexpeditions.content
 
 import com.goodcontent.timedexpeditions.ObeliskConstants
+import com.goodcontent.timedexpeditions.gametest.ObeliskGameTestSupport
 import net.minecraft.nbt.CompoundTag
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -8,6 +9,15 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class ChargeEconomyTest {
+    @Test
+    fun `rollback fixture stays paid even with maximum generated entry discounts`() {
+        val discount = ObeliskModifier(ChargeStat.ENTRY_EFFICIENCY, 50)
+        val rolls = ObeliskModifier.generateModifiers().size
+        fun discounted(cost: Double) = (1..rolls).fold(cost) { value, _ -> discount.reduce(value) }
+        assertTrue(discounted(1.0) < 1.0)
+        assertTrue(discounted(ObeliskGameTestSupport.PENDING_JOIN_COST) >= 1.0)
+    }
+
     @Test
     fun `one pour covers group drain up to tank contents and whole charge units`() {
         assertEquals(5, libationToPour(80 + 4 * 40, 1000))

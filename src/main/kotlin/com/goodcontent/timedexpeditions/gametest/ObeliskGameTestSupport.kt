@@ -207,6 +207,9 @@ private fun canonicalStem(templateId: String): String {
 }
 
 object ObeliskGameTestSupport {
+    // Even five maximum entry discounts must leave at least one unit to debit: 8 / 1.5^5 > 1.
+    internal const val PENDING_JOIN_COST = 8.0
+
     private val gson = GsonBuilder().setPrettyPrinting().create()
     private val runtimeChannel = ResourceLocation.fromNamespaceAndPath(MOD_ID, "run_backend")
     private val memoryChannels = ConcurrentHashMap<net.minecraft.server.MinecraftServer, SocketAddress>()
@@ -1825,7 +1828,7 @@ object ObeliskGameTestSupport {
                 // The bundled End join is free; force a real debit to exercise the rollback path.
                 ObeliskFixtureConfigScope.begin(helper, "obelisk_pending_return")
                 writeDefinitionOverride("test_pending_return_end.json",
-                    requireNotNull(ObeliskDataManager.getObelisk("end")).copy(joinChargeCost = 1.0))
+                    requireNotNull(ObeliskDataManager.getObelisk("end")).copy(joinChargeCost = PENDING_JOIN_COST))
                 reloadData()
             }
             placeChargedDefinitionObelisk(helper, obeliskPos, "end")
