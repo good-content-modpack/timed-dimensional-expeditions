@@ -1,6 +1,8 @@
 package com.goodcontent.timedexpeditions.worldgen
 
+import com.goodcontent.timedexpeditions.trade.TestMinecraftBootstrap
 import net.minecraft.core.BlockPos
+import net.minecraft.world.level.block.Blocks
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -9,7 +11,18 @@ import kotlin.test.assertTrue
 class ObeliskFeatureCourtTest {
     @Test
     fun courtDecorationUsesModdedPottedPlantsOutsideDryBiomes() {
-        val blockId = pickCourtPotBlockId(false, BlockPos(0, 64, 0))
+        // Vanilla unit bootstrap has no optional mod registry entries. Exercise the real
+        // picker with one missing ID and one available pot, then check the empty registry.
+        TestMinecraftBootstrap.bootstrap()
+        val pos = BlockPos(0, 64, 0)
+        val available = "malum:potted_soulwood_sapling"
+        val options = resolveCourtPots(listOf("hexerei:potted_mandrake_plant", available)) {
+            if (it == available) Blocks.POTTED_OAK_SAPLING else null
+        }
+        val blockId = pickCourtPotBlockId(false, pos, options)
+        assertEquals(available, blockId)
+        assertEquals("minecraft:potted_dead_bush", pickCourtPotBlockId(true, pos, options))
+        assertEquals("minecraft:potted_dead_bush", pickCourtPotBlockId(false, pos))
         assertTrue(
             !blockId.startsWith("minecraft:"),
             "Reliquary court dressing should prefer modded potted plants outside dry biomes"

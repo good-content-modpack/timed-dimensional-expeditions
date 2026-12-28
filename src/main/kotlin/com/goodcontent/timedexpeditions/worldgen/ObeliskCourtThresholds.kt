@@ -76,15 +76,15 @@ private fun isCourtPottablePlant(block: Block, path: String): Boolean {
         path.endsWith("_shoots")
 }
 
-private fun pickCourtPot(dry: Boolean, pos: BlockPos): Pair<String, Block>? {
+private fun pickCourtPot(dry: Boolean, pos: BlockPos, resolved: List<Pair<String, Block>>? = null): Pair<String, Block>? {
     if (dry) return null
-    val options = moddedCourtPots
+    val options = resolved ?: moddedCourtPots
     if (options.isEmpty()) return null
     return options[Math.floorMod(pos.x * 37 + pos.z * 19 + pos.y * 7, options.size)]
 }
 
-internal fun pickCourtPotBlockId(dry: Boolean, pos: BlockPos): String =
-    pickCourtPot(dry, pos)?.first ?: "minecraft:potted_dead_bush"
+internal fun pickCourtPotBlockId(dry: Boolean, pos: BlockPos, resolved: List<Pair<String, Block>>? = null): String =
+    pickCourtPot(dry, pos, resolved)?.first ?: "minecraft:potted_dead_bush"
 
 internal fun pickCourtPotBlock(dry: Boolean, pos: BlockPos): Block =
     pickCourtPot(dry, pos)?.second ?: Blocks.POTTED_DEAD_BUSH
