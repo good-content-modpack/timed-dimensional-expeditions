@@ -1,8 +1,8 @@
 package com.goodcontent.timedexpeditions.data
 
 data class ObeliskDefinition(
-    val id: String,
-    val displayName: String,
+    val id: String = "",
+    val displayName: String = "",
     val instanceTemplateId: String = "",
     val targetDimension: String? = null,
     val coordinateScale: Double? = null,

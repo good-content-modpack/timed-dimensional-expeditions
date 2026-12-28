@@ -4,6 +4,7 @@ import com.goodcontent.timedexpeditions.worldgen.structure.DimensionalFontSiteGe
 import com.goodcontent.timedexpeditions.worldgen.structure.DimensionalFontStructurePiece;
 import com.goodcontent.timedexpeditions.data.ObeliskDataManager;
 import com.mojang.brigadier.arguments.StringArgumentType;
+import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityArgument;
@@ -20,6 +21,9 @@ import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.RegisterCommandsEvent;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.server.ServerStoppedEvent;
+import net.minecraft.world.level.Level;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.network.NetworkDirection;
@@ -36,7 +40,52 @@ public final class FontVisualHarness {
             .networkProtocolVersion(() -> "1")
             .clientAcceptedVersions("1"::equals).serverAcceptedVersions("1"::equals).simpleChannel();
     private static final List<String> FONTS = List.of("nether", "aether", "bumblezone");
-    private static BlockPos center;
+    private record Scene(ServerLevel level, BlockPos center, java.util.UUID fontId) {}
+    private interface SceneWork { boolean advance(); }
+    private record Job(ServerLevel level, ServerPlayer observer, SceneWork work) {}
+    private static Scene ready;
+    private static Job building;
+
+    @SubscribeEvent
+    public void stopped(ServerStoppedEvent event) {
+        if (ready != null && ready.level().getServer() == event.getServer()) ready = null;
+        if (building != null && building.level().getServer() == event.getServer()) building = null;
+    }
+
+    @SubscribeEvent
+    public void advanceScene(TickEvent.ServerTickEvent event) {
+        Job job = building;
+        if (event.phase != TickEvent.Phase.END || job == null || job.level().getServer() != event.getServer()) return;
+        try {
+            if (job.observer().serverLevel() != job.level() || event.getServer().getPlayerList().getPlayer(job.observer().getUUID()) != job.observer()
+                    || !canView(job.observer())) throw new IllegalStateException("Observer left the prepared level or camera mode");
+            if (job.work().advance()) building = null;
+        } catch (Exception failure) {
+            building = null;
+            System.err.println("FONT_VISUAL prepare failed: " + failure);
+            job.observer().sendSystemMessage(Component.literal("Font scene failed: " + failure.getMessage()));
+        }
+    }
+
+    private static boolean canView(ServerPlayer player) { return player.isSpectator() || player.isCreative(); }
+
+    private static void publish(ServerPlayer player, ServerLevel level, BlockPos center, String angle) {
+        if (!(level.getBlockEntity(center.above(3)) instanceof com.goodcontent.timedexpeditions.content.ObeliskBlockEntity font))
+            throw new IllegalStateException("Missing generated Font at " + center);
+        ready = new Scene(level, center, font.getObeliskId());
+        if (view(player, angle) == 0) {
+            ready = null;
+            throw new IllegalStateException("Font scene camera was not established");
+        }
+        System.out.println("FONT_VISUAL ready=" + font.getDefinitionId() + " at=" + center.toShortString());
+    }
+
+    private static Scene sceneFor(ServerPlayer player) {
+        Scene scene = ready;
+        if (scene != null && player.serverLevel() == scene.level()) return scene;
+        player.sendSystemMessage(Component.literal("The prepared Font scene is not in your current dimension."));
+        return null;
+    }
 
     public FontVisualHarness() {
         CHANNEL.messageBuilder(CapturePacket.class, 0, NetworkDirection.PLAY_TO_CLIENT)
@@ -72,7 +121,7 @@ public final class FontVisualHarness {
                                 .executes(context -> charge(EntityArgument.getPlayer(context, "player"),
                                         StringArgumentType.getString(context, "state"))))))
                 .then(Commands.literal("quit").then(Commands.argument("player", EntityArgument.player())
-                        .executes(context -> capture(EntityArgument.getPlayer(context, "player"), "__shutdown__"))))
+                        .executes(context -> quitClient(EntityArgument.getPlayer(context, "player")))))
                 .then(Commands.literal("capture").then(Commands.argument("player", EntityArgument.player())
                         .then(Commands.argument("name", StringArgumentType.word())
                                 .executes(context -> capture(EntityArgument.getPlayer(context, "player"),
@@ -83,49 +132,119 @@ public final class FontVisualHarness {
     private static int visitGenerated(ServerPlayer player, String font) {
         ServerLevel level = player.serverLevel();
         ChunkPos spawn = new ChunkPos(level.getSharedSpawnPos());
+        var chunks = new ArrayList<ChunkPos>();
         for (int radius = 0; radius <= 18; radius++) {
             for (int i = -radius; i <= radius; i++) for (int j = -radius; j <= radius; j++) {
-                if (Math.max(Math.abs(i), Math.abs(j)) != radius) continue;
-                var chunk = level.getChunk(spawn.x + i, spawn.z + j,
-                        net.minecraft.world.level.chunk.ChunkStatus.STRUCTURE_STARTS, true);
-                for (var start : chunk.getAllStarts().values()) for (var piece : start.getPieces()) {
-                    if (!(piece instanceof DimensionalFontStructurePiece site) || !font.equals(site.getFontDefinitionId())) continue;
-                    center = site.getFontCenter();
-                    if (!(level.getBlockEntity(center.above(3)) instanceof com.goodcontent.timedexpeditions.content.ObeliskBlockEntity))
-                        throw new IllegalStateException("Missing generated Font at " + center);
-                    System.out.println("FONT_VISUAL generated=" + font + " center=" + center + " biome="
-                            + level.getBiome(center).unwrapKey().orElseThrow().location());
-                    return view(player, "approach");
-                }
+                if (Math.max(Math.abs(i), Math.abs(j)) == radius) chunks.add(new ChunkPos(spawn.x + i, spawn.z + j));
             }
         }
-        throw new IllegalStateException("No generated " + font + " near spawn");
+        var positions = chunks.iterator();
+        ready = null;
+        building = new Job(level, player, () -> {
+            if (!positions.hasNext()) throw new IllegalStateException("No generated " + font + " near spawn");
+            ChunkPos candidate = positions.next();
+            var chunk = level.getChunk(candidate.x, candidate.z, net.minecraft.world.level.chunk.ChunkStatus.STRUCTURE_STARTS, true);
+            for (var start : chunk.getAllStarts().values()) for (var piece : start.getPieces()) {
+                if (!(piece instanceof DimensionalFontStructurePiece site) || !font.equals(site.getFontDefinitionId())) continue;
+                BlockPos center = site.getFontCenter();
+                publish(player, level, center, "approach");
+                System.out.println("FONT_VISUAL generated=" + font + " center=" + center + " biome="
+                        + level.getBiome(center).unwrapKey().orElseThrow().location());
+                return true;
+            }
+            return false;
+        });
+        System.out.println("FONT_VISUAL searching=" + font);
+        return 1;
     }
 
     private static int prepare(final ServerPlayer player, final String font, final String biome) {
+        ServerLevel level = player.serverLevel();
+        if (level.dimension() != Level.OVERWORLD) {
+            player.sendSystemMessage(Component.literal("Font visual scenes must be prepared in the Overworld."));
+            return 0;
+        }
+        if (!canView(player) || building != null) {
+            player.sendSystemMessage(Component.literal("Use an idle Spectator or Creative observer; only one visual scene can build at a time."));
+            return 0;
+        }
         if (FONTS.contains(font) && biome.equals("generated")) return visitGenerated(player, font);
         if (!FONTS.contains(font) || !(biome.equals("forest") || biome.equals("desert"))) {
             player.sendSystemMessage(Component.literal("Use nether/aether/bumblezone and forest/desert/generated."));
             return 0;
         }
-        ServerLevel level = player.serverLevel();
         int x = Math.floorDiv(player.blockPosition().getX() + 80, 16) * 16 + 8;
         int z = Math.floorDiv(player.blockPosition().getZ() - 80, 16) * 16 + 8;
         boolean landmark = !net.minecraftforge.fml.ModList.get().isLoaded("better_celestial_events");
         int y = landmark ? level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) - 1 : 80;
-        center = new BlockPos(x, y, z);
+        BlockPos center = new BlockPos(x, y, z);
         if (ObeliskDataManager.INSTANCE.getObelisk(font) == null) {
             player.sendSystemMessage(Component.literal("Font definition unavailable in the visual runtime: " + font));
             return 0;
         }
-        for (int dx = -33; dx <= 33; dx++) {
-            for (int dz = -33; dz <= 33; dz++) {
-                BlockPos floor = center.offset(dx, 0, dz);
-                level.setBlock(floor, Blocks.GRASS_BLOCK.defaultBlockState(), 3);
-                for (int height = 1; height <= (landmark ? 22 : 13); height++)
-                    level.setBlock(floor.above(height), Blocks.AIR.defaultBlockState(), 3);
-            }
+        int cleared = landmark ? 22 : 13;
+        if (!VisualSceneBudget.fitsHeight(y, cleared, level.getMinBuildHeight(), level.getMaxBuildHeight())
+                || !level.getWorldBorder().isWithinBounds(center.offset(-33, 0, -33))
+                || !level.getWorldBorder().isWithinBounds(center.offset(33, 0, 33))) {
+            player.sendSystemMessage(Component.literal("Font pad and biome volume must fit fully in the world bounds."));
+            return 0;
         }
+        ready = null;
+        building = new Job(level, player, new PadBuilder(level, player, center, cleared, font, biome, landmark));
+        System.out.println("FONT_VISUAL preparing=" + font);
+        return 1;
+    }
+
+    private static final class PadBuilder implements SceneWork {
+        private final ServerLevel level;
+        private final ServerPlayer player;
+        private final BlockPos center;
+        private final int columns;
+        private final String font, biome;
+        private final boolean landmark;
+        private final VisualSceneBudget terrain, pieces = new VisualSceneBudget(25);
+        private DimensionalFontStructurePiece piece;
+
+        PadBuilder(ServerLevel level, ServerPlayer player, BlockPos center, int clearedHeight, String font, String biome, boolean landmark) {
+            this.level = level; this.player = player; this.center = center;
+            columns = clearedHeight + 1; this.font = font; this.biome = biome; this.landmark = landmark;
+            terrain = new VisualSceneBudget(67 * 67 * columns);
+        }
+
+        @Override public boolean advance() {
+            if (piece == null) {
+                if (!terrain.advance(2048, this::editCell)) return false;
+                tintBiome(player, level, center, biome);
+                piece = new DimensionalFontStructurePiece(center, 0x464f4e5456495355L, font, 22500.0, DimensionalFontSiteGenerator.LAYOUT_VERSION);
+                return false;
+            }
+            if (!pieces.advance(1, this::placeSlice)) return false;
+            if (!landmark) placeReturnControl(level, center);
+            publish(player, level, center, landmark ? "approach" : "overview");
+            return true;
+        }
+
+        private void editCell(int index) {
+            int column = index / columns, height = index % columns;
+            BlockPos pos = center.offset(column / 67 - 33, height, column % 67 - 33);
+            var target = height == 0 ? Blocks.GRASS_BLOCK.defaultBlockState() : Blocks.AIR.defaultBlockState();
+            if (level.getBlockState(pos) != target) level.setBlock(pos, target, net.minecraft.world.level.block.Block.UPDATE_CLIENTS
+                    | net.minecraft.world.level.block.Block.UPDATE_KNOWN_SHAPE);
+        }
+
+        private void placeSlice(int index) {
+            ChunkPos origin = new ChunkPos(center);
+            ChunkPos slice = new ChunkPos(origin.x - 2 + index / 5, origin.z - 2 + index % 5);
+            BoundingBox box = new BoundingBox(slice.getMinBlockX(), level.getMinBuildHeight(), slice.getMinBlockZ(),
+                    slice.getMaxBlockX(), level.getMaxBuildHeight() - 1, slice.getMaxBlockZ());
+            if (landmark) Heightmap.primeHeightmaps(level.getChunk(slice.x, slice.z), java.util.EnumSet.of(Heightmap.Types.WORLD_SURFACE_WG));
+            piece.postProcess(level, level.structureManager(), level.getChunkSource().getGenerator(),
+                    RandomSource.create(0x464f4e5456495355L), box, slice, BlockPos.ZERO);
+        }
+    }
+
+    private static void tintBiome(ServerPlayer player, ServerLevel level, BlockPos center, String biome) {
+        int x = center.getX(), y = center.getY(), z = center.getZ();
         String fillBiome = "fillbiome " + (x - 8) + " " + (y - 4) + " " + (z - 8) + " "
                 + (x + 8) + " " + (y + 8) + " " + (z + 8) + " minecraft:" + biome;
         int changed = level.getServer().getCommands().performPrefixedCommand(
@@ -133,75 +252,59 @@ public final class FontVisualHarness {
         System.out.println("FONT_VISUAL biome=" + level.getBiome(center).unwrapKey().orElseThrow().location()
                 + " changed=" + changed + " center=" + center);
 
-        DimensionalFontStructurePiece piece = new DimensionalFontStructurePiece(center,
-                0x464f4e5456495355L, font, 22500.0, DimensionalFontSiteGenerator.LAYOUT_VERSION);
-        ChunkPos centerChunk = new ChunkPos(center);
-        for (int chunkX = centerChunk.x - 2; chunkX <= centerChunk.x + 2; chunkX++) {
-            for (int chunkZ = centerChunk.z - 2; chunkZ <= centerChunk.z + 2; chunkZ++) {
-                ChunkPos slice = new ChunkPos(chunkX, chunkZ);
-                BoundingBox box = new BoundingBox(slice.getMinBlockX(), level.getMinBuildHeight(), slice.getMinBlockZ(),
-                        slice.getMaxBlockX(), level.getMaxBuildHeight() - 1, slice.getMaxBlockZ());
-                if (landmark) Heightmap.primeHeightmaps(level.getChunk(chunkX, chunkZ),
-                        java.util.EnumSet.of(Heightmap.Types.WORLD_SURFACE_WG));
-                piece.postProcess(level, level.structureManager(), level.getChunkSource().getGenerator(),
-                        RandomSource.create(0x464f4e5456495355L), box, slice, BlockPos.ZERO);
-            }
-        }
-        if (landmark) return view(player, "approach");
+    }
+
+    private static void placeReturnControl(ServerLevel level, BlockPos center) {
         BlockPos returnControl = center.offset(3, 3, 0);
         level.setBlock(returnControl.below(), Blocks.OXIDIZED_COPPER.defaultBlockState(), 3);
         level.setBlock(returnControl, com.goodcontent.timedexpeditions.registry.ModBlocks.INSTANCE.getRETURN_FONT().get().defaultBlockState(), 3);
         if (level.getBlockEntity(returnControl) instanceof com.goodcontent.timedexpeditions.content.ObeliskBlockEntity seal)
             seal.setChargeStoredForDebug(0);
         System.out.println("FONT_VISUAL return_seal_control=" + returnControl);
-        view(player, "overview");
-        player.sendSystemMessage(Component.literal("Font visual: " + font + " on " + biome + " at " + center));
-        return 1;
     }
 
     private static int enter(final ServerPlayer player) {
-        if (center == null) return 0;
-        ServerLevel level = player.serverLevel();
-        for (int dx = -5; dx <= 5; dx++) for (int dy = 0; dy <= 8; dy++) for (int dz = -5; dz <= 5; dz++) {
-            BlockPos pos = center.offset(dx, dy, dz);
-            var state = level.getBlockState(pos);
-            if (!state.is(com.goodcontent.timedexpeditions.registry.ModBlocks.INSTANCE.getOBELISK().get())) continue;
-            player.connection.teleport(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 2.5, 180.0f, 0.0f);
-            player.connection.resetPosition();
-            player.setNoGravity(false);
-            player.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, net.minecraft.world.item.ItemStack.EMPTY);
-            state.getBlock().use(state, level, pos, player, net.minecraft.world.InteractionHand.MAIN_HAND,
-                    new net.minecraft.world.phys.BlockHitResult(net.minecraft.world.phys.Vec3.atCenterOf(pos), net.minecraft.core.Direction.UP, pos, false));
-            boolean bound = com.goodcontent.timedexpeditions.runtime.run.RunRegistry.INSTANCE.getRun(player.getUUID()) != null;
-            System.out.println("FONT_VISUAL entered=" + bound + " player=" + player.getGameProfile().getName()
-                    + " dimension=" + player.serverLevel().dimension().location());
-            return bound ? 1 : 0;
+        Scene scene = sceneFor(player);
+        if (scene == null) return 0;
+        BlockPos pos = scene.center().above(3);
+        var state = scene.level().getBlockState(pos);
+        if (!state.is(com.goodcontent.timedexpeditions.registry.ModBlocks.INSTANCE.getOBELISK().get())
+                || !(scene.level().getBlockEntity(pos) instanceof com.goodcontent.timedexpeditions.content.ObeliskBlockEntity font)
+                || !scene.fontId().equals(font.getObeliskId())) return 0;
+        if (!player.getMainHandItem().isEmpty()) {
+            player.sendSystemMessage(Component.literal("Select an empty main-hand slot before entering the Font."));
+            return 0;
         }
-        return 0;
+        player.connection.teleport(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 2.5, 180.0f, 0.0f);
+        player.connection.resetPosition();
+        state.getBlock().use(state, scene.level(), pos, player, net.minecraft.world.InteractionHand.MAIN_HAND,
+                new net.minecraft.world.phys.BlockHitResult(net.minecraft.world.phys.Vec3.atCenterOf(pos), net.minecraft.core.Direction.UP, pos, false));
+        boolean bound = com.goodcontent.timedexpeditions.runtime.run.RunRegistry.INSTANCE.getRun(player.getUUID()) != null;
+        System.out.println("FONT_VISUAL entered=" + bound + " player=" + player.getGameProfile().getName()
+                + " dimension=" + player.serverLevel().dimension().location());
+        return bound ? 1 : 0;
     }
 
     /** Pair with /celestial force open_ways; empty reservoirs must stay empty beneath the particles. */
     private static int charge(final ServerPlayer player, final String state) {
-        if (center == null || !List.of("empty", "half", "full").contains(state)) return 0;
-        ServerLevel level = player.serverLevel();
-        int changed = 0;
-        for (int dx = -5; dx <= 5; dx++) for (int dy = 0; dy <= 8; dy++) for (int dz = -5; dz <= 5; dz++) {
-            BlockPos pos = center.offset(dx, dy, dz);
-            if (level.getBlockEntity(pos) instanceof com.goodcontent.timedexpeditions.content.ObeliskBlockEntity font
-                    && font.getBlockState().is(com.goodcontent.timedexpeditions.registry.ModBlocks.INSTANCE.getOBELISK().get())) {
-                font.setChargeStoredForDebug(state.equals("empty") ? 0 : state.equals("half") ? font.getMaxChargeStored() / 2 : font.getMaxChargeStored());
-                font.setActiveRun(null);
-                System.out.println("FONT_VISUAL readiness=" + font.isReadyToOpen() + " free=" + font.isOpenWaysAvailable()
-                        + " stored=" + font.saveWithoutMetadata().getInt("charge_stored") + " at=" + pos);
-                changed++;
-            }
-        }
-        System.out.println("FONT_VISUAL charge=" + state + " count=" + changed);
-        return changed;
+        Scene scene = sceneFor(player);
+        if (scene == null || !List.of("empty", "half", "full").contains(state)) return 0;
+        BlockPos pos = scene.center().above(3);
+        if (!(scene.level().getBlockEntity(pos) instanceof com.goodcontent.timedexpeditions.content.ObeliskBlockEntity font)
+                || !font.getBlockState().is(com.goodcontent.timedexpeditions.registry.ModBlocks.INSTANCE.getOBELISK().get())
+                || !scene.fontId().equals(font.getObeliskId()) || font.getActiveRunId() != null
+                || com.goodcontent.timedexpeditions.runtime.run.RunRegistry.INSTANCE.protectsOrigin(font)) return 0;
+        font.setChargeStoredForDebug(state.equals("empty") ? 0 : state.equals("half") ? font.getMaxChargeStored() / 2 : font.getMaxChargeStored());
+        System.out.println("FONT_VISUAL readiness=" + font.isReadyToOpen() + " free=" + font.isOpenWaysAvailable()
+                + " stored=" + font.saveWithoutMetadata().getInt("charge_stored") + " at=" + pos);
+        System.out.println("FONT_VISUAL charge=" + state + " count=1");
+        return 1;
     }
 
     private static int view(final ServerPlayer player, final String angle) {
-        if (center == null) return 0;
+        Scene scene = sceneFor(player);
+        if (scene == null || !canView(player)) return 0;
+        BlockPos center = scene.center();
         double x; double y; double z; float yaw; float pitch;
         switch (angle) {
             case "approach" -> {
@@ -262,13 +365,25 @@ public final class FontVisualHarness {
         // Fixture camera teleports can be acknowledged inside the same local server tick.
         // Keep the native movement baseline coherent; never disable speed validation.
         player.connection.resetPosition();
-        player.setNoGravity(true);
+        if (player.isCreative() && !player.getAbilities().flying) {
+            player.getAbilities().flying = true;
+            player.onUpdateAbilities();
+        }
         return 1;
     }
 
     private static int capture(final ServerPlayer player, final String name) {
-        if (!name.matches("[a-z0-9_-]{1,48}")) return 0;
+        if (!FontVisualCaptureName.isScreenshot(name)) return 0;
+        if (ready == null || ready.level().getServer() != player.getServer()) {
+            player.sendSystemMessage(Component.literal("Wait for FONT_VISUAL ready before capture."));
+            return 0;
+        }
         CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), new CapturePacket(name));
+        return 1;
+    }
+
+    private static int quitClient(ServerPlayer player) {
+        CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), new CapturePacket(FontVisualCaptureName.SHUTDOWN));
         return 1;
     }
 

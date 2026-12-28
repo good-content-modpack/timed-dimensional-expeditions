@@ -31,8 +31,16 @@ class FontPourerBlock(properties: Properties) : Block(properties), EntityBlock {
     override fun use(state: BlockState, level: Level, pos: BlockPos, player: Player,
                      hand: InteractionHand, hit: BlockHitResult): InteractionResult {
         val pourer = level.getBlockEntity(pos) as? FontPourerBlockEntity ?: return InteractionResult.PASS
-        return if (FluidUtil.interactWithFluidHandler(player, hand, pourer.fluidHandler()))
-            InteractionResult.sidedSuccess(level.isClientSide) else InteractionResult.PASS
+        val handler = pourer.fluidHandler()
+        if (level.isClientSide) {
+            val held = player.getItemInHand(hand)
+            if (held.isEmpty || !FluidUtil.getFluidHandler(held).isPresent) return InteractionResult.PASS
+            val probe = held.copyWithCount(1)
+            val transferPossible = FluidUtil.tryFillContainer(probe, handler, Int.MAX_VALUE, null, false).isSuccess
+                || FluidUtil.tryEmptyContainer(probe, handler, Int.MAX_VALUE, null, false).isSuccess
+            return if (transferPossible) InteractionResult.SUCCESS else InteractionResult.PASS
+        }
+        return if (FluidUtil.interactWithFluidHandler(player, hand, handler)) InteractionResult.CONSUME else InteractionResult.PASS
     }
 
     override fun animateTick(state: BlockState, level: Level, pos: BlockPos, random: RandomSource) {

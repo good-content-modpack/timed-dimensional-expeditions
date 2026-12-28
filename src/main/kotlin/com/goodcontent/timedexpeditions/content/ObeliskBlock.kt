@@ -35,6 +35,7 @@ import net.minecraft.world.level.block.state.properties.BooleanProperty
 import net.minecraft.world.level.material.FluidState
 import net.minecraft.world.level.material.Fluids
 import net.minecraft.world.item.context.BlockPlaceContext
+import net.minecraft.network.chat.Component
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.level.pathfinder.PathComputationType
 import net.minecraft.world.phys.BlockHitResult
@@ -118,17 +119,18 @@ class ObeliskBlock(
         hand: InteractionHand,
         hit: BlockHitResult
     ): InteractionResult {
-        if (level.isClientSide) return InteractionResult.SUCCESS
+        val held = player.getItemInHand(hand)
+        if (returnOnly && (!held.isEmpty || player.isShiftKeyDown)) return InteractionResult.PASS
+        if (!returnOnly && !held.isEmpty && held.item !is AxeItem) return InteractionResult.PASS
+        val obelisk = if (returnOnly) null else level.getBlockEntity(pos) as? ObeliskBlockEntity ?: return InteractionResult.PASS
+        if (level.isClientSide) {
+            val axeCanScrape = obelisk != null && held.item is AxeItem && !obelisk.isNaturallyGenerated &&
+                obelisk.hasScrapableAltarCopper(level)
+            return if (held.isEmpty || axeCanScrape) InteractionResult.SUCCESS else InteractionResult.PASS
+        }
         val serverLevel = level as? ServerLevel ?: return InteractionResult.PASS
         val serverPlayer = player as? ServerPlayer ?: return InteractionResult.PASS
-        val held = player.getItemInHand(hand)
-
-        if (returnOnly) {
-            if (!held.isEmpty || player.isShiftKeyDown) return InteractionResult.PASS
-            return useAsEmptyHand(serverLevel, pos, serverPlayer, hand)
-        }
-
-        val obelisk = level.getBlockEntity(pos) as? ObeliskBlockEntity ?: return InteractionResult.PASS
+        if (obelisk == null) return useAsEmptyHand(serverLevel, pos, serverPlayer, hand)
 
         if (held.item is AxeItem && !obelisk.isNaturallyGenerated) {
             val scraped = obelisk.scrapeAltarCopperOxidation(level)
@@ -149,21 +151,23 @@ class ObeliskBlock(
             val obelisk = level.getBlockEntity(pos) as? ObeliskBlockEntity ?: return InteractionResult.PASS
             return activateFont(level, pos, player, hand, obelisk)
         }
-        playDrinkingFeedback(level, pos, player, hand, RunRegistry.drinkReturnFont(player))
+        playDrinkingFeedback(level, pos, player, hand, RunRegistry.drinkReturnFontInteraction(player))
         return InteractionResult.CONSUME
     }
 
     private fun activateFont(level: ServerLevel, pos: BlockPos, player: ServerPlayer, hand: InteractionHand,
                              obelisk: ObeliskBlockEntity): InteractionResult {
-        playDrinkingFeedback(level, pos, player, hand, RunRegistry.activateObelisk(player, obelisk, pos))
+        playDrinkingFeedback(level, pos, player, hand, RunRegistry.activateInteraction(player, obelisk, pos))
         return InteractionResult.CONSUME
     }
 
     private fun playDrinkingFeedback(level: ServerLevel, pos: BlockPos, player: ServerPlayer, hand: InteractionHand,
-                                     result: String?) {
-        if (result?.startsWith("Drinking") == true) {
+                                     result: RunRegistry.FontInteraction) {
+        if (result.drank) {
             player.swing(hand, true)
             level.playSound(null, pos, SoundEvents.HONEY_DRINK, SoundSource.BLOCKS, 0.7f, 0.75f)
+        } else {
+            player.displayClientMessage(Component.literal(result.message), true)
         }
     }
 

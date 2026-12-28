@@ -27,9 +27,7 @@ import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.level.levelgen.Heightmap
 import net.minecraft.world.phys.AABB
 import net.minecraftforge.gametest.PrefixGameTestTemplate
-import java.nio.file.FileSystems
 import java.nio.file.Files
-import java.nio.file.Path
 
 @PrefixGameTestTemplate(false)
 class ObeliskDataGameTests {
@@ -262,6 +260,7 @@ class ObeliskDataGameTests {
 
     @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_data_overworld_presence", timeoutTicks = 1600)
     fun generated_overworld_chunks_produce_cultivation_centers(helper: GameTestHelper) {
+        ObeliskFixtureConfigScope.begin(helper, "obelisk_data_overworld_presence")
         ObeliskGameTestSupport.generatedOverworldChunksProduceCultivationCenters(helper)
     }
 
@@ -405,15 +404,4 @@ class ObeliskDataGameTests {
         }
     }
 
-    private fun openResourceFolder(resourceUri: java.net.URI, resourceFolder: String): AutoCloseablePath {
-        if (resourceUri.scheme == "jar") {
-            val fileSystem = FileSystems.newFileSystem(resourceUri, emptyMap<String, Any>())
-            return AutoCloseablePath(fileSystem.getPath("/$resourceFolder")) { fileSystem.close() }
-        }
-        return AutoCloseablePath(Path.of(resourceUri)) { }
-    }
-
-    private class AutoCloseablePath(val path: Path, private val closeAction: () -> Unit) : AutoCloseable {
-        override fun close() = closeAction()
-    }
 }

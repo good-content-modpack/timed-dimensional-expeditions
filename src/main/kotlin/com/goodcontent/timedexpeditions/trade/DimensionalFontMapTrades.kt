@@ -20,6 +20,7 @@ import net.minecraft.world.entity.npc.Villager
 import net.minecraft.world.inventory.MerchantMenu
 import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
+import net.minecraft.world.item.Items
 import net.minecraft.world.item.MapItem
 import net.minecraft.world.item.trading.MerchantOffer
 import net.minecraft.world.level.saveddata.maps.MapDecoration
@@ -39,7 +40,8 @@ object DimensionalFontMapTrades {
     @JvmStatic
     fun setSellerDefinitionIds(sellerData: CompoundTag, allowedTypes: Set<String>) {
         writeStringSet(sellerData, ALLOWED_TYPES_TAG, allowedTypes)
-        writeSoldTypes(sellerData, readSoldTypes(sellerData).intersect(allowedTypes))
+        val retained = readSoldTypes(sellerData).intersect(allowedTypes)
+        writeSoldTypes(sellerData, if (retained.containsAll(allowedTypes)) emptySet() else retained)
     }
 
     /** Stable JVM entry point used by the pack's wandering-trader integration. */
@@ -71,27 +73,27 @@ object DimensionalFontMapTrades {
     @SubscribeEvent
     fun onTradeCompleted(event: TradeWithVillagerEvent) {
         val offer = event.merchantOffer
-        val soldDefinitionId = offer.result.tag?.getString(DimensionalFontMapListing.DEFINITION_TAG)
-            ?.takeIf(String::isNotBlank)
-            ?: return
+        val soldDefinitionId = authoredDefinitionId(offer.result) { ObeliskDataManager.getObelisk(it) != null } ?: return
         val villager = event.abstractVillager
         val level = villager.level() as? ServerLevel ?: return
-        FontLocationSavedData.get(level.server).recordMapSale(soldDefinitionId)
-        val configured = readStringSet(villager.persistentData, ALLOWED_TYPES_TAG)
-        val eligibleTypes = if (configured.isEmpty()) DimensionalFontMapListing.enabledDefinitionIds()
-            else configured.intersect(DimensionalFontMapListing.enabledDefinitionIds())
-        val soldTypes = advanceSoldTypes(readSoldTypes(villager.persistentData), soldDefinitionId, eligibleTypes)
-        writeSoldTypes(villager.persistentData, soldTypes)
-
-        val nextMap = DimensionalFontMapListing(0).nextMap(level, villager.blockPosition(), soldTypes, eligibleTypes)
-        if (nextMap == null) {
-            offer.setToOutOfStock()
+        if (MapItem.getSavedData(offer.result, level) == null) return
+        val eligibleTypes = configuredTypes(villager.persistentData, DimensionalFontMapListing.enabledDefinitionIds())
+        if (soldDefinitionId !in eligibleTypes) {
+            offer.setToOutOfStock() // stale authored map, never rotate into a different theme
         } else {
-            replaceOfferResult(offer, nextMap)
+            FontLocationSavedData.get(level.server).recordMapSale(soldDefinitionId)
+            val soldTypes = advanceSoldTypes(readSoldTypes(villager.persistentData), soldDefinitionId, eligibleTypes)
+            val listing = DimensionalFontMapListing(0)
+            val (nextMap, cycle) = nextInCycle(soldTypes) { excluded ->
+                listing.nextMap(level, villager.blockPosition(), excluded, eligibleTypes)
+            }
+            writeSoldTypes(villager.persistentData, cycle)
+            if (nextMap == null) offer.setToOutOfStock() else replaceOfferResult(offer, nextMap)
         }
 
         val player = event.entity as? ServerPlayer ?: return
         val menu = player.containerMenu as? MerchantMenu ?: return
+        if (villager.tradingPlayer !== player || !menu.stillValid(player)) return
         player.connection.send(
             ClientboundMerchantOffersPacket(
                 menu.containerId,
@@ -102,6 +104,22 @@ object DimensionalFontMapTrades {
                 villager is Villager && villager.canRestock()
             )
         )
+    }
+
+    internal fun configuredTypes(data: CompoundTag, enabled: Set<String>): Set<String> =
+        if (data.contains(ALLOWED_TYPES_TAG)) readStringSet(data, ALLOWED_TYPES_TAG).intersect(enabled) else enabled
+
+    internal fun authoredDefinitionId(stack: ItemStack, known: (String) -> Boolean): String? {
+        if (!stack.`is`(Items.FILLED_MAP)) return null
+        val tag = stack.tag ?: return null
+        if (!tag.contains("map", Tag.TAG_INT.toInt()) || !tag.contains(DimensionalFontMapListing.DEFINITION_TAG, Tag.TAG_STRING.toInt())) return null
+        return tag.getString(DimensionalFontMapListing.DEFINITION_TAG).takeIf { it.isNotBlank() && known(it) }
+    }
+
+    internal fun <T : Any> nextInCycle(excluded: Set<String>, find: (Set<String>) -> T?): Pair<T?, Set<String>> {
+        find(excluded)?.let { return it to excluded }
+        if (excluded.isNotEmpty()) find(emptySet())?.let { return it to emptySet() }
+        return null to excluded
     }
 
     internal fun advanceSoldTypes(
@@ -166,9 +184,8 @@ class DimensionalFontMapListing(
         excludedTypes: Set<String>,
         currency: Item,
         allowedTypes: Set<String>
-    ): MerchantOffer? = nextMap(level, origin, excludedTypes, allowedTypes)?.let { map ->
-        createOffer(map, villagerXp, currency)
-    }
+    ): MerchantOffer? = DimensionalFontMapTrades.nextInCycle(excludedTypes) { excluded -> nextMap(level, origin, excluded, allowedTypes) }
+        .first?.let { map -> createOffer(map, villagerXp, currency) }
 
     companion object {
         const val DEFINITION_TAG = "timed_expeditions:font_definition_id"

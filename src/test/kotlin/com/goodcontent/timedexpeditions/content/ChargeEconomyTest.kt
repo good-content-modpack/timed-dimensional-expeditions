@@ -2,13 +2,62 @@ package com.goodcontent.timedexpeditions.content
 
 import com.goodcontent.timedexpeditions.ObeliskConstants
 import com.goodcontent.timedexpeditions.gametest.ObeliskGameTestSupport
+import com.goodcontent.timedexpeditions.trade.TestMinecraftBootstrap
 import net.minecraft.nbt.CompoundTag
+import net.minecraft.world.level.block.Blocks
+import net.minecraft.world.level.block.StairBlock
+import net.minecraft.core.Direction
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ChargeEconomyTest {
+    @Test fun `integer capacity bonuses neither lose exact units nor wrap`() {
+        assertEquals(115, ObeliskModifier(ChargeStat.MAX_CHARGE, 15).applyTo(100))
+        assertEquals(116, ObeliskModifier(ChargeStat.MAX_CHARGE, 15).applyTo(101))
+        assertEquals(Int.MAX_VALUE, ObeliskModifier(ChargeStat.MAX_CHARGE, 50).applyTo(Int.MAX_VALUE))
+    }
+
+    @Test fun `regen surplus cannot carry across a complete fill`() {
+        assertEquals(ChargeRefill(1, 0.0), planChargeRefill(1, 0.75, 1.0))
+        assertEquals(ChargeRefill(0, 0.25), planChargeRefill(1, 0.0, 0.25))
+        assertEquals(ChargeRefill(2, 0.25), planChargeRefill(10, 0.75, 1.5))
+        assertEquals(ChargeRefill(0, 0.0), planChargeRefill(2, Double.NaN, 0.0))
+    }
+
+    @Test fun `dormant passive clock stops dirtying and resumes without retroactive charge`() {
+        assertEquals(PassiveChargeTick(null, 0.0), passiveChargeTick(1, 2, 20, 0.0))
+        assertEquals(PassiveChargeTick(null, 0.0), passiveChargeTick(null, 1000, 20, 0.0))
+        assertEquals(PassiveChargeTick(1000, 0.0), passiveChargeTick(null, 1000, 20, 1.25))
+        assertEquals(PassiveChargeTick(1004, 5.0), passiveChargeTick(1000, 1004, 20, 1.25))
+        assertEquals(PassiveChargeTick(1004, 0.0), passiveChargeTick(1200, 1004, 20, 1.25))
+        assertEquals(PassiveChargeTick(1004, 6.0), passiveChargeTick(1000, 1004, 6, Double.MAX_VALUE))
+    }
+
+    @Test fun `a paid drain must cover the full fractional cost and prior carry`() {
+        assertNull(planChargeDrain(0, 0.0, 0.25))
+        assertNull(planChargeDrain(1, 0.75, 0.5))
+        assertNull(planChargeDrain(1, 0.0, 1.5))
+        assertNull(planChargeDrain(100, 0.0, Double.POSITIVE_INFINITY))
+        assertNull(planChargeDrain(100, 0.0, Double.NaN))
+        assertEquals(FontChargeDrain(0, 0.75), planChargeDrain(0, 0.75, 0.0))
+        assertEquals(FontChargeDrain(1, 0.0), planChargeDrain(1, 0.75, 0.25))
+        assertEquals(FontChargeDrain(0, 0.75), planChargeDrain(1, 0.25, 0.5))
+    }
+
+    @Test fun `vanilla transitions restore solid copper and retain stair properties`() {
+        TestMinecraftBootstrap.bootstrap()
+        assertEquals(Blocks.COPPER_BLOCK, previousWeatheringCopper(Blocks.EXPOSED_COPPER))
+        val stair = Blocks.WEATHERED_CUT_COPPER_STAIRS.defaultBlockState().setValue(StairBlock.FACING, Direction.WEST)
+        val restored = previousWeatheringCopper(stair.block)?.withPropertiesOf(stair)
+        assertEquals(Blocks.EXPOSED_CUT_COPPER_STAIRS, restored?.block)
+        assertEquals(Direction.WEST, restored?.getValue(StairBlock.FACING))
+        assertNull(previousWeatheringCopper(Blocks.WAXED_EXPOSED_COPPER))
+        assertNull(previousWeatheringCopper(Blocks.STONE))
+    }
+
     @Test
     fun `rollback fixture stays paid even with maximum generated entry discounts`() {
         val discount = ObeliskModifier(ChargeStat.ENTRY_EFFICIENCY, 50)

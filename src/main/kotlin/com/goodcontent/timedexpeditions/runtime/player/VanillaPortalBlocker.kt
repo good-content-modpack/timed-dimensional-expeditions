@@ -6,14 +6,28 @@ import net.minecraft.world.entity.Entity
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.world.item.Items
-import net.minecraft.world.level.Level
 import net.minecraft.world.level.block.Block
 import net.minecraft.world.level.block.Blocks
 import net.minecraftforge.event.entity.EntityTravelToDimensionEvent
 import net.minecraftforge.event.entity.player.PlayerInteractEvent
 import net.minecraftforge.event.level.BlockEvent
 import net.minecraftforge.eventbus.api.SubscribeEvent
+import kotlin.math.ceil
 import kotlin.math.floor
+
+private val supportedPortalBlocks = setOf(
+    ResourceLocation("minecraft", "nether_portal"),
+    ResourceLocation("minecraft", "end_portal"),
+    ResourceLocation("minecraft", "end_portal_frame"),
+    ResourceLocation("minecraft", "end_gateway"),
+    ResourceLocation("aether", "aether_portal")
+)
+
+internal fun isSupportedPortalId(id: ResourceLocation): Boolean = id in supportedPortalBlocks
+
+/** Only cells with positive overlap; exact contact with the upper face is not intersection. */
+internal fun overlappedPortalCells(min: Double, max: Double): IntRange =
+    if (max > min) floor(min).toInt() until ceil(max).toInt() else IntRange.EMPTY
 
 object VanillaPortalBlocker {
 
@@ -39,13 +53,12 @@ object VanillaPortalBlocker {
         val clicked = event.level.getBlockState(event.pos)
         val heldIdPath = BuiltInRegistries.ITEM.getKey(held).path
 
-        val tryingToIgniteNetherPortal =
-            (held == Items.FLINT_AND_STEEL || held == Items.FIRE_CHARGE) && clicked.`is`(Blocks.OBSIDIAN)
+        // Let ordinary ignition proceed. PortalSpawnEvent separately rejects a completed frame.
         val tryingToActivateEndPortal = held == Items.ENDER_EYE && clicked.`is`(Blocks.END_PORTAL_FRAME)
         val tryingToUsePortalSystemItem = heldIdPath.contains("portal") || heldIdPath.contains("gateway")
         val interactingWithPortalSystemBlock = isPortalSystemBlock(clicked.block)
 
-        if (tryingToIgniteNetherPortal || tryingToActivateEndPortal || (tryingToUsePortalSystemItem && interactingWithPortalSystemBlock)) {
+        if (tryingToActivateEndPortal || (tryingToUsePortalSystemItem && interactingWithPortalSystemBlock)) {
             event.isCanceled = true
         }
     }
@@ -53,7 +66,7 @@ object VanillaPortalBlocker {
     @SubscribeEvent
     fun onEntityTravelToDimension(event: EntityTravelToDimensionEvent) {
         val player = event.entity as? ServerPlayer
-        if (player != null && FontTravelAuthorization.permits(player, event.dimension)) return
+        if (player != null && FontTravelAuthorization.consume(player, event.dimension)) return
         if (event.dimension.location() in fontOnlyDimensions) {
             event.isCanceled = true
             return
@@ -66,15 +79,12 @@ object VanillaPortalBlocker {
     private fun isEntityTouchingPortalSystem(entity: Entity): Boolean {
         val level = entity.level()
         val bounds = entity.boundingBox
-        val minX = floor(bounds.minX).toInt()
-        val minY = floor(bounds.minY).toInt()
-        val minZ = floor(bounds.minZ).toInt()
-        val maxX = floor(bounds.maxX).toInt()
-        val maxY = floor(bounds.maxY).toInt()
-        val maxZ = floor(bounds.maxZ).toInt()
-        for (x in minX..maxX) {
-            for (y in minY..maxY) {
-                for (z in minZ..maxZ) {
+        val xs = overlappedPortalCells(bounds.minX, bounds.maxX)
+        val ys = overlappedPortalCells(bounds.minY, bounds.maxY)
+        val zs = overlappedPortalCells(bounds.minZ, bounds.maxZ)
+        for (x in xs) {
+            for (y in ys) {
+                for (z in zs) {
                     val state = level.getBlockState(BlockPos(x, y, z))
                     if (isPortalSystemBlock(state.block)) {
                         return true
@@ -85,11 +95,5 @@ object VanillaPortalBlocker {
         return false
     }
 
-    private fun isPortalSystemBlock(block: Block): Boolean {
-        if (block == Blocks.NETHER_PORTAL || block == Blocks.END_PORTAL || block == Blocks.END_GATEWAY || block == Blocks.END_PORTAL_FRAME) {
-            return true
-        }
-        val path = BuiltInRegistries.BLOCK.getKey(block).path
-        return path.contains("portal") || path.contains("gateway")
-    }
+    private fun isPortalSystemBlock(block: Block): Boolean = isSupportedPortalId(BuiltInRegistries.BLOCK.getKey(block))
 }

@@ -321,23 +321,34 @@ object ObeliskGameTestSupport {
         ObeliskFixtureConfigScope.begin(helper, if (existing) "celestial_existing" else "celestial_new")
         val server = helper.level.server
         helper.assertTrue(net.minecraftforge.fml.ModList.get().isLoaded("better_celestial_events"), "Celestial supplement requires the real provider")
-        val first = connectHeadlessPlayer(helper)
-        val second = connectHeadlessPlayer(helper)
+        val originalTime = server.overworld().dayTime
+        val noEvent = com.bettercontent.celestial.api.CelestialEvent.NONE
+        val openWays = com.bettercontent.celestial.api.CelestialEvent.OPEN_WAYS
+        // Inspect the provider's raw occurrence: its public view intentionally hides it across dawn.
+        fun snapshot() = com.bettercontent.celestial.calendar.CalendarSavedData.get(server).calendar().state().active()
+        helper.assertTrue(snapshot().event() == noEvent, "Celestial fixture requires an idle provider")
+        ObeliskFixtureConfigScope.defer { server.overworld().dayTime = originalTime }
+        var ownedOccurrence: Long? = null
+        fun command(text: String) = server.commands.performPrefixedCommand(server.createCommandSourceStack().withPermission(4), text)
+        ObeliskFixtureConfigScope.defer {
+            val current = snapshot()
+            if (current.event() == openWays && current.occurrenceId() == ownedOccurrence) command("celestial end")
+        }
+        fun forceOpenWays() {
+            helper.assertTrue(snapshot().event() == noEvent, "Refusing to replace an existing celestial occurrence")
+            try {
+                check(command("celestial force open_ways") > 0) { "Could not start fixture Open Ways" }
+            } finally {
+                snapshot().takeIf { it.event() == openWays }?.let { ownedOccurrence = it.occurrenceId() }
+            }
+        }
+        val first = connectHeadlessPlayer(helper).also { ObeliskFixtureConfigScope.defer { it.close(server) } }
+        val second = connectHeadlessPlayer(helper).also { ObeliskFixtureConfigScope.defer { it.close(server) } }
         val origin = helper.absolutePos(BlockPos(9, 2, 3))
         val pourPos = helper.absolutePos(BlockPos(5, 2, 3))
         var runId: UUID? = null
-        fun command(text: String) = server.commands.performPrefixedCommand(server.createCommandSourceStack().withPermission(4), text)
-        fun cleanup() {
-            command("celestial end")
-            ObeliskFixtureConfigScope.restoreWrites()
-            reloadData()
-            runId?.let { RunRegistry.finishRun(server, it) }
-            (helper.level.getBlockEntity(pourPos) as? ObeliskBlockEntity)?.setActiveRun(null)
-            first.close(server)
-            second.close(server)
-        }
-        try {
-            command("celestial end")
+        ObeliskFixtureConfigScope.defer { (runId ?: RunRegistry.getRun(first.player.uuid)?.runId)?.let { RunRegistry.finishRun(server, it) } }
+        run {
             // The shipped End definition is intentionally disabled; this native fixture enables
             // only its local test copy rather than weakening valid-Font admission in production.
             writeDefinitionOverride("test_celestial_end.json", requireNotNull(ObeliskDataManager.getObelisk("end")).copy(enabled = true, worldgenWeight = 1.0, joinChargeCost = 200.0))
@@ -347,12 +358,12 @@ object ObeliskGameTestSupport {
             if (!existing) {
                 font.setChargeStoredForDebug(0)
                 helper.assertTrue(!font.isReadyToOpen() && font.getStartChargeCost() > 0.0 && font.getJoinChargeCost() > 0.0, "Ordinary empty Fonts remain charge-gated")
-                command("celestial force open_ways")
+                forceOpenWays()
             }
             val result = RunRegistry.activateObelisk(first.player, font, origin)
-            helper.assertTrue(result?.startsWith("Drinking from ") == true, "Expected entry, got $result")
-            runId = requireNotNull(RunRegistry.getRun(first.player.uuid)).runId
-            if (existing) command("celestial force open_ways")
+            runId = RunRegistry.getRun(first.player.uuid)?.runId
+            helper.assertTrue(result?.startsWith("Drinking from ") == true && runId != null, "Expected entry, got $result")
+            if (existing) forceOpenWays()
             helper.assertTrue(font.isOpenWaysAvailable(), "Expected production Open Ways snapshot")
             val stored = font.getChargeStored()
             // A paused fractional drain must survive unchanged, including through free joining.
@@ -367,7 +378,9 @@ object ObeliskGameTestSupport {
             placeChargedDefinitionObelisk(helper, pourPos, "nether")
             val pourFont = helper.level.getBlockEntity(pourPos) as ObeliskBlockEntity
             pourFont.setChargeStoredForDebug(0)
-            pourFont.setActiveRun(UUID.randomUUID())
+            val simulatedPourRun = UUID.randomUUID()
+            ObeliskFixtureConfigScope.defer { if (pourFont.activeRunId == simulatedPourRun) pourFont.setActiveRun(null) }
+            pourFont.setActiveRun(simulatedPourRun)
             helper.level.setBlock(pourPos.above(2), ModBlocks.FONT_POURER.get().defaultBlockState(), 3)
             val pourer = helper.level.getBlockEntity(pourPos.above(2)) as com.goodcontent.timedexpeditions.content.FontPourerBlockEntity
             val fluid = requireNotNull(net.minecraftforge.registries.ForgeRegistries.FLUIDS.getValue(ResourceLocation("timed_expeditions", "nether_libation")))
@@ -387,7 +400,7 @@ object ObeliskGameTestSupport {
                     second.systemMessages().any { it.contains("Dawn is close.") }, "Both travellers receive the 200-tick warning")
             }
             helper.runAfterDelay(60) {
-                try {
+                run {
                     first.pump(server); second.pump(server)
                     helper.assertTrue(font.getChargeStored() == stored, "Open Ways must not drain or refill existing stored charge")
                     helper.assertTrue(font.saveWithoutMetadata().getDouble("fractional_drain_carry") == 0.625, "Free costs/drain preserve fractions")
@@ -406,17 +419,10 @@ object ObeliskGameTestSupport {
                     }, onSuccess = {
                         helper.assertTrue(!FontChunkTicketManager.hasTicket(runId!!), "Dawn extraction releases ticket")
                         helper.assertTrue(font.getStartChargeCost() > 0.0, "Normal entry costs resume without retroactive costs")
-                        cleanup()
                         helper.succeed()
                     })
-                } catch (failure: Throwable) {
-                    cleanup()
-                    throw failure
                 }
             }
-        } catch (failure: Throwable) {
-            cleanup()
-            throw failure
         }
     }
 
@@ -806,12 +812,16 @@ object ObeliskGameTestSupport {
         ObeliskFixtureConfigScope.begin(helper, if (simulateHarnessInput) "obelisk_commands_harness" else "obelisk_activation_player")
         val server = helper.level.server
         val client = connectHeadlessPlayer(helper)
+        ObeliskFixtureConfigScope.defer { client.close(server) }
         val player = client.player
         val fontEvents = FontEventRecorder(player.uuid)
+        ObeliskFixtureConfigScope.defer { MinecraftForge.EVENT_BUS.unregister(fontEvents) }
         MinecraftForge.EVENT_BUS.register(fontEvents)
+        var ownedRun: UUID? = null
+        ObeliskFixtureConfigScope.defer { (ownedRun ?: RunRegistry.getRun(player.uuid)?.runId)?.let { RunRegistry.finishRun(server, it) } }
         val obeliskPos = helper.absolutePos(BlockPos(4, 2, 1))
 
-        try {
+        run {
             configureActivationTestDimensionDrink(server)
             helper.level.setBlock(obeliskPos.below(), Blocks.OBSIDIAN.defaultBlockState(), 3)
             helper.level.setBlock(obeliskPos, ModBlocks.OBELISK.get().defaultBlockState(), 3)
@@ -849,6 +859,7 @@ object ObeliskGameTestSupport {
                 } else {
                     block.use(helper.level.getBlockState(obeliskPos), helper.level, obeliskPos, player, InteractionHand.MAIN_HAND, hit)
                 }
+                ownedRun = obelisk.activeRunId ?: RunRegistry.getRun(player.uuid)?.runId
                 helper.assertTrue(
                     activationResult == InteractionResult.CONSUME || activationResult == InteractionResult.SUCCESS,
                     "Expected charged obelisk activation to consume the interaction"
@@ -924,17 +935,11 @@ object ObeliskGameTestSupport {
                             helper.assertTrue(returnEvent.runId == runId, "Expected Font return event to preserve the entered run identity")
                             helper.assertTrue(returnEvent.targetDimension == Level.END, "Expected Font return event to preserve the entered destination")
                             helper.assertTrue(returnEvent.aggregateId == enterEvent.aggregateId, "Expected Font return event to preserve the matching aggregate")
-                            MinecraftForge.EVENT_BUS.unregister(fontEvents)
-                            client.close(server)
                             helper.succeed()
                         })
                     })
                 })
             }
-        } catch (t: Throwable) {
-            MinecraftForge.EVENT_BUS.unregister(fontEvents)
-            client.close(server)
-            throw t
         }
     }
 
@@ -942,10 +947,13 @@ object ObeliskGameTestSupport {
         ObeliskFixtureConfigScope.begin(helper, "obelisk_activation_minimum_charge")
         val server = helper.level.server
         val client = connectHeadlessPlayer(helper)
+        ObeliskFixtureConfigScope.defer { client.close(server) }
         val player = client.player
         val obeliskPos = helper.absolutePos(BlockPos(4, 2, 6))
+        var ownedRun: UUID? = null
+        ObeliskFixtureConfigScope.defer { (ownedRun ?: RunRegistry.getRun(player.uuid)?.runId)?.let { RunRegistry.finishRun(server, it) } }
 
-        try {
+        run {
             configureActivationTestDimensionDrink(server)
             helper.level.setBlock(obeliskPos.below(), Blocks.OBSIDIAN.defaultBlockState(), 3)
             helper.level.setBlock(obeliskPos, ModBlocks.OBELISK.get().defaultBlockState(), 3)
@@ -981,6 +989,7 @@ object ObeliskGameTestSupport {
 
                 obelisk.setChargeStoredForDebug(requiredCharge)
                 val accepted = RunRegistry.activateObelisk(player, obelisk, obeliskPos)
+                ownedRun = obelisk.activeRunId
                 helper.assertTrue(
                     accepted?.startsWith("Drinking from ") == true,
                     "Expected font activation at its opening cost to start the run, got: $accepted"
@@ -989,12 +998,8 @@ object ObeliskGameTestSupport {
                 helper.assertTrue(runId != null && RunRegistry.get(runId) != null, "Expected funded font to create a run")
                 helper.assertTrue(obelisk.chargeStored < requiredCharge, "Expected successful entry to consume opening charge")
                 runId?.let { RunRegistry.finishRun(server, it) }
-                client.close(server)
                 helper.succeed()
             }
-        } catch (t: Throwable) {
-            client.close(server)
-            throw t
         }
     }
 
@@ -1004,6 +1009,7 @@ object ObeliskGameTestSupport {
         configureActivationTestDimensionDrink(server)
         waitForPreparedTemplate(helper, "end") {
             val run = beginRunOrFail(server, "end")
+            ObeliskFixtureConfigScope.defer { if (RunRegistry.get(run.runId) != null) RunRegistry.finishRun(server, run.runId) }
 
             waitUntil(helper, 400, "Expected end run to target canonical End dimension", condition = {
                 val record = RunRegistry.get(run.runId)
@@ -1157,8 +1163,7 @@ object ObeliskGameTestSupport {
         withSerializedTestDataMutation {
             deleteTestConfigs()
             val server = helper.level.server
-            val clientA = connectHeadlessPlayer(helper)
-            val clientB = connectHeadlessPlayer(helper)
+            val (clientA, clientB) = connectHeadlessPair(helper)
             val playerA = clientA.player
             val playerB = clientB.player
 
@@ -1596,18 +1601,10 @@ object ObeliskGameTestSupport {
         val terrainTicket = net.minecraft.server.level.TicketType.create(
             "font_gametest_terrain", java.util.Comparator.comparingLong<ChunkPos> { it.toLong() }
         )
-        val leasedChunks = mutableListOf<ChunkPos>()
-        fun releaseTerrain() {
-            leasedChunks.forEach { helper.level.chunkSource.removeRegionTicket(terrainTicket, it, 0, it) }
-            leasedChunks.clear()
-        }
+        val terrainLeases = FixtureTeardown()
+        ObeliskFixtureConfigScope.defer(terrainLeases::close)
         fun schedule(delay: Long, action: () -> Unit) {
-            helper.runAfterDelay(delay) {
-                try { action() } catch (failure: Throwable) {
-                    releaseTerrain()
-                    throw failure
-                }
-            }
+            helper.runAfterDelay(delay) { action() }
         }
 
         fun findNext(index: Int) {
@@ -1617,7 +1614,7 @@ object ObeliskGameTestSupport {
                 distinctFonts.forEachIndexed { fontIndex, fontPos ->
                     assertGeneratedAltar(helper, fontPos, "generated-overworld-$fontIndex", requireBroadLowerStep = false, masonry = true)
                 }
-                releaseTerrain()
+                terrainLeases.close()
                 helper.succeed()
                 return
             }
@@ -1650,8 +1647,8 @@ object ObeliskGameTestSupport {
             }
             val end = minOf(index + 8, chunks.size)
             chunks.subList(index, end).forEach {
+                terrainLeases.add { helper.level.chunkSource.removeRegionTicket(terrainTicket, it, 0, it) }
                 helper.level.chunkSource.addRegionTicket(terrainTicket, it, 0, it)
-                leasedChunks += it
                 helper.level.getChunk(it.x, it.z)
             }
             schedule(1) { loadNext(end) }
@@ -1816,8 +1813,7 @@ object ObeliskGameTestSupport {
 
     fun secondPlayerJoinsExistingRunAndBothReturn(helper: GameTestHelper, closeWhileOffline: Boolean = false) {
         val server = helper.level.server
-        val clientA = connectHeadlessPlayer(helper)
-        val clientB = connectHeadlessPlayer(helper)
+        val (clientA, clientB) = connectHeadlessPair(helper)
         val playerA = clientA.player
         val playerB = clientB.player
         val originDimension = playerA.serverLevel().dimension()
@@ -2058,16 +2054,35 @@ object ObeliskGameTestSupport {
         placeChargedDefinitionObelisk(helper, firstPos, "end")
         placeChargedDefinitionObelisk(helper, secondPos, "nether")
 
-        val loaded = ObeliskRuntimeService.listLoaded(server)
-        helper.assertTrue(
-            loaded.any { it.blockPos == firstPos } && loaded.any { it.blockPos == secondPos },
-            "Expected runtime service listLoaded to include both placed timed_expeditions"
-        )
-
-        val nearest = ObeliskRuntimeService.findNearestObelisk(helper.level, firstPos, 4)
-        helper.assertTrue(nearest != null, "Expected runtime service to find nearest obelisk")
-        helper.assertTrue(nearest!!.blockPos == firstPos, "Expected nearest loaded obelisk lookup to return the closest position")
-        helper.succeed()
+        val level = helper.level
+        val spawn = level.sharedSpawnPos
+        val x = spawn.x + 17 * 16
+        val z = spawn.z
+        val y = level.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z) + 2
+        val farPos = BlockPos(x, y, z)
+        helper.assertTrue(!level.isOutsideBuildHeight(farPos) && level.isEmptyBlock(farPos), "Expected an empty far Font fixture position")
+        level.setBlock(farPos, ModBlocks.OBELISK.get().defaultBlockState(), 2)
+        val far = level.getBlockEntity(farPos) as? ObeliskBlockEntity ?: error("Missing far Font block entity")
+        ObeliskFixtureConfigScope.defer {
+            if (level.getBlockEntity(farPos) === far) level.removeBlock(farPos, false)
+        }
+        helper.runAfterDelay(1) {
+            val loaded = ObeliskRuntimeService.listLoaded(server)
+            helper.assertTrue(loaded.any { it.blockPos == firstPos } && loaded.any { it.blockPos == secondPos },
+                "Expected runtime service listLoaded to include both placed timed_expeditions")
+            val nearest = ObeliskRuntimeService.findNearestObelisk(level, firstPos, 4)
+            helper.assertTrue(nearest != null && nearest.blockPos == firstPos,
+                "Expected nearest loaded obelisk lookup to return the closest position")
+            helper.assertTrue(loaded.any { it.obeliskId == far.obeliskId && it.blockPos == farPos },
+                "Expected a loaded Font beyond the former spawn radius in listLoaded")
+            helper.assertTrue(ObeliskRuntimeService.findNearestObelisk(level, farPos, 0) === far,
+                "Expected a radius-zero lookup at the far Font to agree")
+            helper.assertTrue(level.getBlockEntity(farPos) === far, "Far fixture lost ownership")
+            level.removeBlock(farPos, false)
+            helper.assertTrue(ObeliskRuntimeService.listLoaded(server).none { it.obeliskId == far.obeliskId },
+                "Expected the removed far Font to leave the index")
+            helper.succeed()
+        }
     }
 
     fun terrainClearingTaskIsRemoved(helper: GameTestHelper) {
@@ -2119,7 +2134,7 @@ object ObeliskGameTestSupport {
         placeChargedDefinitionObelisk(helper, obeliskPos, "end")
         val obelisk = helper.level.getBlockEntity(obeliskPos) as? ObeliskBlockEntity
             ?: error("Expected obelisk block entity for passive regeneration test")
-        val deterministicModifiers = obelisk.updateTag.copy().also { tag ->
+        val deterministicModifiers = obelisk.saveWithoutMetadata().also { tag ->
             tag.putInt("modifier_count", 1)
             tag.put("modifier_0", CompoundTag().also { modifier ->
                 modifier.putString("stat", "PASSIVE_REGEN")
@@ -2131,7 +2146,9 @@ object ObeliskGameTestSupport {
 
         helper.runAfterDelay(12) {
             helper.assertTrue(obelisk.chargeStored >= 15.0, "Expected a loaded font to regenerate at 1.25 charge per tick")
-            val persisted = obelisk.updateTag.copy()
+            val persisted = obelisk.saveWithoutMetadata()
+            helper.assertTrue(persisted.contains("inventory") && !obelisk.updateTag.contains("inventory") &&
+                !obelisk.updateTag.contains("last_passive_regen_game_time"), "Client tracking must not expose the disk-only buffer or clock")
             val savedCharge = obelisk.chargeStored
             val savedGameTime = persisted.getLong("last_passive_regen_game_time")
 
@@ -2158,7 +2175,7 @@ object ObeliskGameTestSupport {
         placeChargedDefinitionObelisk(helper, obeliskPos, "end")
         val obelisk = helper.level.getBlockEntity(obeliskPos) as? ObeliskBlockEntity
             ?: error("Expected obelisk block entity for regeneration clock test")
-        val deterministicModifiers = obelisk.updateTag.copy().also { tag ->
+        val deterministicModifiers = obelisk.saveWithoutMetadata().also { tag ->
             tag.putInt("modifier_count", 1)
             tag.put("modifier_0", CompoundTag().also { modifier ->
                 modifier.putString("stat", "PASSIVE_REGEN")
@@ -2168,7 +2185,7 @@ object ObeliskGameTestSupport {
         obelisk.load(deterministicModifiers)
         val now = helper.level.gameTime
 
-        val cleanTag = obelisk.updateTag.copy().also { tag ->
+        val cleanTag = obelisk.saveWithoutMetadata().also { tag ->
             tag.remove("charge_stored")
             tag.remove("last_passive_regen_game_time")
             tag.remove("active_run_id")
@@ -2193,7 +2210,7 @@ object ObeliskGameTestSupport {
         helper.assertTrue(obelisk.chargeStored == 0.0, "Expected an active font not to charge")
         obelisk.setActiveRun(null)
 
-        val futureTag = obelisk.updateTag.copy().also { tag ->
+        val futureTag = obelisk.saveWithoutMetadata().also { tag ->
             tag.putInt("charge_stored", 0)
             tag.putLong("last_passive_regen_game_time", now + 10_000L)
             tag.remove("active_run_id")
@@ -2203,6 +2220,15 @@ object ObeliskGameTestSupport {
         helper.assertTrue(obelisk.chargeStored == 0.0, "Expected a future timestamp to reset without granting charge")
         obelisk.advancePassiveRegeneration(now + 4L)
         helper.assertTrue(obelisk.chargeStored == 5.0, "Expected charging to resume at 1.25 charge/t from the reset baseline")
+        helper.assertTrue(obelisk.drainCharge(0.5), "Expected fractional charge to fit")
+        val withDebt = obelisk.saveWithoutMetadata()
+        obelisk.load(withDebt)
+        helper.assertTrue(obelisk.drainCharge(0.5) && obelisk.chargeStored == 4.0, "Fractional debit must persist across save/load")
+        obelisk.setChargeStoredForDebug(obelisk.getMaxChargeStored() - 1)
+        obelisk.regenerateCharge(0.75)
+        obelisk.restoreRunCharge(1)
+        helper.assertTrue(obelisk.drainCharge(1) && obelisk.regenerateCharge(0.25) == 0.0,
+            "Filling to capacity must not bank fractional regeneration past the next debit")
 
         val returnPos = helper.absolutePos(BlockPos(24, 2, 20))
         helper.level.setBlock(returnPos, ModBlocks.RETURN_FONT.get().defaultBlockState(), 3)
@@ -2298,72 +2324,101 @@ object ObeliskGameTestSupport {
         }
     }
 
+    internal fun forgetMemoryChannel(server: net.minecraft.server.MinecraftServer) { memoryChannels.remove(server) }
+
+    private fun connectHeadlessPair(helper: GameTestHelper): Pair<ConnectedTestClient, ConnectedTestClient> {
+        val first = connectHeadlessPlayer(helper)
+        try { return first to connectHeadlessPlayer(helper) } catch (failure: Throwable) {
+            try { first.close(helper.level.server) } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
+            throw failure
+        }
+    }
+
     private fun connectHeadlessPlayer(helper: GameTestHelper, profile: GameProfile? = null): ConnectedTestClient {
         val server = helper.level.server
         val serverConnectionListener = requireNotNull(server.connection) { "Expected server connection listener to be available" }
-        val existingConnections = synchronized(serverConnectionListener.connections) {
-            serverConnectionListener.connections.toSet()
-        }
         val recorder = HeadlessClientRecorder()
         val initialAddress = memoryChannels.computeIfAbsent(server) { serverConnectionListener.startMemoryChannel() }
-        val initialAttempt = openLocalClient(serverConnectionListener, existingConnections, initialAddress, recorder)
+        val initialAttempt = openLocalClient(serverConnectionListener, initialAddress, recorder)
         val connected = initialAttempt ?: run {
             memoryChannels.remove(server, initialAddress)
             val fallbackAddress = serverConnectionListener.startMemoryChannel()
             memoryChannels[server] = fallbackAddress
-            openLocalClient(serverConnectionListener, existingConnections, fallbackAddress, recorder)
+            openLocalClient(serverConnectionListener, fallbackAddress, recorder)
         } ?: error("Expected a new memory-channel server connection")
         val (clientConnection, serverConnection) = connected
-        NetworkHooks.registerServerLoginChannel(serverConnection, ClientIntentionPacket("localhost", 0, ConnectionProtocol.LOGIN))
-
-        val player = server.playerList.getPlayerForLogin(
-            profile ?: GameProfile(
-                UUID.randomUUID(),
-                "test-obelisk-${UUID.randomUUID().toString().substring(0, 8)}"
+        var allocated: ServerPlayer? = null
+        try {
+            NetworkHooks.registerServerLoginChannel(serverConnection, ClientIntentionPacket("localhost", 0, ConnectionProtocol.LOGIN))
+            val player = server.playerList.getPlayerForLogin(
+                profile ?: GameProfile(UUID.randomUUID(), "test-obelisk-${UUID.randomUUID().toString().substring(0, 8)}")
             )
-        )
-        val spawn = helper.absolutePos(BlockPos(1, 2, 1))
-        player.moveTo(spawn.x + 0.5, spawn.y.toDouble(), spawn.z + 0.5, 0.0F, 0.0F)
-        server.playerList.placeNewPlayer(serverConnection, player)
-        recorder.pump(clientConnection)
-        return ConnectedTestClient(player, clientConnection, recorder)
+            allocated = player
+            val spawn = helper.absolutePos(BlockPos(1, 2, 1))
+            player.moveTo(spawn.x + 0.5, spawn.y.toDouble(), spawn.z + 0.5, 0.0F, 0.0F)
+            server.playerList.placeNewPlayer(serverConnection, player)
+            recorder.pump(clientConnection)
+            return ConnectedTestClient(player, clientConnection, recorder)
+        } catch (failure: Throwable) {
+            val reason = Component.literal("Headless GameTest login failed")
+            val cleanup = FixtureTeardown()
+            cleanup.add { clientConnection.disconnect(reason) }
+            cleanup.add { serverConnection.disconnect(reason) }
+            cleanup.add { allocated?.let { if (server.playerList.getPlayer(it.uuid) === it) server.playerList.remove(it) } }
+            try { cleanup.close() } catch (release: Throwable) { failure.addSuppressed(release) }
+            throw failure
+        }
     }
 
     private fun openLocalClient(
         serverConnectionListener: net.minecraft.server.network.ServerConnectionListener,
-        existingConnections: Set<Connection>,
         address: SocketAddress,
         recorder: HeadlessClientRecorder
     ): Pair<Connection, Connection>? {
-        val clientConnection = Connection.connectToLocalServer(address)
-        clientConnection.setListener(recorder.listener)
-        val serverConnection = waitForServerConnection(serverConnectionListener, existingConnections, clientConnection, recorder)
-        if (serverConnection != null) {
-            return clientConnection to serverConnection
+        val client = Connection.connectToLocalServer(address)
+        val peerAddress = client.channel()?.localAddress()
+        val peer = try {
+            client.setListener(recorder.listener)
+            waitForLocalPeer(serverConnectionListener, address, peerAddress, client, recorder)
+        } catch (error: Throwable) {
+            try { releaseLocalAttempt(serverConnectionListener, address, peerAddress, client) }
+            catch (release: Throwable) { error.addSuppressed(release) }
+            throw error
         }
-        clientConnection.disconnect(Component.literal("Headless GameTest connection bootstrap timed out"))
-        clientConnection.handleDisconnection()
+        if (peer != null) return client to peer
+        releaseLocalAttempt(serverConnectionListener, address, peerAddress, client)
         return null
     }
 
-    private fun waitForServerConnection(
-        serverConnectionListener: net.minecraft.server.network.ServerConnectionListener,
-        existingConnections: Set<Connection>,
-        clientConnection: Connection,
-        recorder: HeadlessClientRecorder
-    ): Connection? {
-        repeat(80) {
-            serverConnectionListener.tick()
-            recorder.pump(clientConnection)
-            val serverConnection = synchronized(serverConnectionListener.connections) {
-                serverConnectionListener.connections.firstOrNull { it !in existingConnections && it.isConnected }
-            }
-            if (serverConnection != null) {
-                return serverConnection
-            }
+    private fun waitForLocalPeer(listener: net.minecraft.server.network.ServerConnectionListener, address: SocketAddress,
+                                 peerAddress: SocketAddress?, client: Connection, recorder: HeadlessClientRecorder): Connection? {
+        for (attempt in 0 until 80) {
+            listener.tick()
+            recorder.pump(client)
+            val peer = exactLocalPeer(listener, address, peerAddress)
+            if (peer?.isConnected == true) return peer
             LockSupport.parkNanos(2_000_000L)
         }
         return null
+    }
+
+    private fun exactLocalPeer(listener: net.minecraft.server.network.ServerConnectionListener, address: SocketAddress,
+                               peerAddress: SocketAddress?): Connection? {
+        if (peerAddress !is io.netty.channel.local.LocalAddress) return null
+        return synchronized(listener.connections) {
+            listener.connections.singleOrNull { it.channel() is io.netty.channel.local.LocalChannel &&
+                it.channel().remoteAddress() == peerAddress && it.channel().localAddress() == address }
+        }
+    }
+
+    private fun releaseLocalAttempt(listener: net.minecraft.server.network.ServerConnectionListener, address: SocketAddress,
+                                    peerAddress: SocketAddress?, client: Connection) {
+        val reason = Component.literal("Headless GameTest connection bootstrap failed")
+        val teardown = FixtureTeardown()
+        teardown.add { client.handleDisconnection() }
+        teardown.add { client.disconnect(reason) }
+        teardown.add { exactLocalPeer(listener, address, peerAddress)?.disconnect(reason) }
+        teardown.close()
     }
 
     private fun emeraldCount(obelisk: ObeliskBlockEntity?): Int {
@@ -2641,16 +2696,28 @@ object ObeliskGameTestSupport {
     private fun prepareGenerationSurfaceInSlices(
         helper: GameTestHelper, center: BlockPos, clearThroughY: Int, onComplete: () -> Unit
     ) {
-        fun writeSlice(startY: Int) {
-            if (startY > clearThroughY) {
-                onComplete()
-                return
+        val level = helper.level
+        DisposableFontTerrainFixture.requireOwned(level.server)
+        val minY = level.minBuildHeight
+        val height = (clearThroughY - minY + 1).coerceAtLeast(0)
+        val total = 41 * 41 * height
+        fun writeSlice(cursor: Int) {
+            val end = minOf(cursor + 4096, total)
+            for (index in cursor until end) {
+                val column = index / height
+                val y = minY + index % height
+                val pos = BlockPos(center.x + column / 41 - 20, y, center.z + column % 41 - 20)
+                val state = when {
+                    y < center.y - 2 -> Blocks.STONE.defaultBlockState()
+                    y == center.y - 2 -> Blocks.DIRT.defaultBlockState()
+                    y == center.y - 1 -> Blocks.GRASS_BLOCK.defaultBlockState()
+                    else -> Blocks.AIR.defaultBlockState()
+                }
+                if (level.getBlockState(pos) != state) level.setBlock(pos, state, 3)
             }
-            val endY = minOf(startY + 7, clearThroughY)
-            writeGenerationSurfaceSlice(helper, center, startY, endY)
-            helper.runAfterDelay(1) { writeSlice(endY + 1) }
+            if (end == total) onComplete() else helper.runAfterDelay(1) { writeSlice(end) }
         }
-        helper.runAfterDelay(1) { writeSlice(helper.level.minBuildHeight) }
+        helper.runAfterDelay(1) { writeSlice(0) }
     }
 
     private fun chunkInteriorTestAnchor(pos: BlockPos): BlockPos {
@@ -2759,50 +2826,33 @@ object ObeliskGameTestSupport {
         return count
     }
 
-    private fun locateGeneratedObeliskPos(helper: GameTestHelper, center: BlockPos, definitionId: String? = null): BlockPos? {
-        var best: BlockPos? = null
-        var bestScore = Int.MAX_VALUE
-        for (dy in -64..96) {
-            for (dx in -8..8) {
-                for (dz in -8..8) {
-                    val candidate = center.offset(dx, dy, dz)
-                    val blockEntity = helper.level.getBlockEntity(candidate) as? ObeliskBlockEntity
-                    val isObelisk = blockEntity != null || helper.level.getBlockState(candidate).`is`(ModBlocks.OBELISK.get())
-                    val matchesDefinition = definitionId == null || blockEntity?.definitionId == definitionId
-                    if (isObelisk && matchesDefinition) {
-                        val score = dx * dx + dz * dz + abs(dy)
-                        if (score < bestScore) {
-                            best = candidate
-                            bestScore = score
-                        }
-                    }
-                }
-            }
-        }
-        return best
-    }
+    private fun locateGeneratedObeliskPos(helper: GameTestHelper, center: BlockPos, definitionId: String? = null): BlockPos? =
+        nearestGeneratedFont(helper, center, 8, -64, definitionId)
 
-    private fun locateGeneratedObeliskPosInArea(helper: GameTestHelper, center: BlockPos, horizontalRadius: Int, definitionId: String? = null): BlockPos? {
-        var best: BlockPos? = null
-        var bestScore = Int.MAX_VALUE
-        for (dy in -96..96) {
-            for (dx in -horizontalRadius..horizontalRadius) {
-                for (dz in -horizontalRadius..horizontalRadius) {
-                    val candidate = center.offset(dx, dy, dz)
-                    val blockEntity = helper.level.getBlockEntity(candidate) as? ObeliskBlockEntity
-                    val isObelisk = blockEntity != null || helper.level.getBlockState(candidate).`is`(ModBlocks.OBELISK.get())
-                    val matchesDefinition = definitionId == null || blockEntity?.definitionId == definitionId
-                    if (isObelisk && matchesDefinition) {
-                        val score = dx * dx + dz * dz + abs(dy)
-                        if (score < bestScore) {
-                            best = candidate
-                            bestScore = score
-                        }
+    private fun locateGeneratedObeliskPosInArea(helper: GameTestHelper, center: BlockPos, horizontalRadius: Int, definitionId: String? = null): BlockPos? =
+        nearestGeneratedFont(helper, center, horizontalRadius, -96, definitionId)
+
+    private fun nearestGeneratedFont(helper: GameTestHelper, center: BlockPos, radius: Int, minDy: Int,
+                                     definitionId: String?): BlockPos? {
+        val level = helper.level
+        val candidates = sequence {
+            for (cx in (center.x - radius shr 4)..(center.x + radius shr 4)) {
+                for (cz in (center.z - radius shr 4)..(center.z + radius shr 4)) {
+                    val chunk = level.chunkSource.getChunkNow(cx, cz) ?: continue
+                    for (pos in chunk.blockEntitiesPos) {
+                        if (abs(pos.x - center.x) > radius || abs(pos.z - center.z) > radius || pos.y - center.y !in minDy..96) continue
+                        if (!chunk.getBlockState(pos).`is`(ModBlocks.OBELISK.get())) continue
+                        val font = chunk.getBlockEntity(pos) as? ObeliskBlockEntity ?: continue
+                        if (!font.isRemoved && (definitionId == null || font.definitionId == definitionId)) yield(pos.immutable())
                     }
                 }
             }
         }
-        return best
+        return candidates.minWithOrNull(compareBy<BlockPos> {
+            val dx = it.x - center.x
+            val dz = it.z - center.z
+            dx * dx + dz * dz + abs(it.y - center.y)
+        }.thenBy { it.y }.thenBy { it.x }.thenBy { it.z })
     }
 
     private fun clearGeneratedDimensionDrinkInArea(helper: GameTestHelper, center: BlockPos, horizontalRadius: Int) {
@@ -2844,20 +2894,11 @@ object ObeliskGameTestSupport {
     }
 
     private fun configureActivationTestDimensionDrink(server: net.minecraft.server.MinecraftServer) {
-        deleteTestConfigs()
-        writeDefinitionOverride(
-            "test_activation_nether.json",
-            ObeliskDefinition(
-                id = "nether",
-                displayName = "Nether Obelisk",
-                instanceTemplateId = "nether",
-                requiredNamespace = "minecraft",
-                enabled = false,
-                worldgenWeight = 0.0,
-                rewardTableId = "nether"
-            )
-        )
-        reloadDataWithCommand(server)
+        val end = requireNotNull(ObeliskDataManager.getObelisk("end"))
+        if (!end.enabled) {
+            writeDefinitionOverride("test_activation_end.json", end.copy(enabled = true))
+            reloadDataWithCommand(server)
+        }
     }
 
     private fun deleteTestInstanceTemplates() = ObeliskFixtureConfigScope.restoreWrites()
@@ -2896,11 +2937,12 @@ object ObeliskGameTestSupport {
             if (closed) return
             closed = true
             val reason = Component.literal("test complete")
-            if (server.playerList.players.contains(player)) {
-                player.connection.disconnect(reason)
+            try {
+                if (server.playerList.getPlayer(player.uuid) === player) player.connection.disconnect(reason)
+            } finally {
+                clientConnection.disconnect(reason)
+                recorder.pump(clientConnection)
             }
-            clientConnection.disconnect(reason)
-            recorder.pump(clientConnection)
         }
     }
 

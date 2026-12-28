@@ -9,35 +9,49 @@ import com.goodcontent.timedexpeditions.data.ObeliskDataManager
 import net.minecraft.core.BlockPos
 import net.minecraft.server.MinecraftServer
 import net.minecraft.server.level.ServerLevel
-import net.minecraft.world.level.chunk.LevelChunk
+import net.minecraftforge.event.server.ServerStoppedEvent
+import net.minecraftforge.eventbus.api.SubscribeEvent
+import net.minecraftforge.fml.common.Mod
+import java.util.IdentityHashMap
 import java.util.UUID
 
+internal const val MAX_FONT_QUERY_RADIUS_CHUNKS = 32
+internal fun validFontQueryRadius(radius: Int): Boolean = radius in 0..MAX_FONT_QUERY_RADIUS_CHUNKS
+
+/** Owner and tracked value are compared by identity; a late unload cannot evict a replacement. */
+internal class LoadedFontIndex<S : Any, F : Any> {
+    private val byServer = IdentityHashMap<S, MutableMap<UUID, F>>()
+
+    fun add(server: S, id: UUID, font: F) { byServer.getOrPut(server) { linkedMapOf() }[id] = font }
+    fun remove(server: S, id: UUID, font: F) {
+        val fonts = byServer[server] ?: return
+        if (fonts[id] === font) fonts.remove(id)
+        if (fonts.isEmpty()) byServer.remove(server)
+    }
+    fun get(server: S, id: UUID): F? = byServer[server]?.get(id)
+    fun entries(server: S): Collection<F> = byServer[server]?.values.orEmpty()
+    fun forget(server: S) { byServer.remove(server) }
+}
+
+@Mod.EventBusSubscriber(modid = "timed_expeditions")
 object ObeliskRuntimeService : ObeliskService {
-    private val loadedDimensionDrinks = linkedMapOf<UUID, ObeliskBlockEntity>()
+    private val loadedDimensionDrinks = LoadedFontIndex<MinecraftServer, ObeliskBlockEntity>()
 
     override fun getState(server: MinecraftServer, obeliskId: UUID): ObeliskState? {
         return findObelisk(server, obeliskId)?.toState()
     }
 
-    override fun listLoaded(server: MinecraftServer): List<ObeliskState> {
-        return server.allLevels
-            .asSequence()
-            .filterIsInstance<ServerLevel>()
-            .flatMap { level ->
-                loadedChunks(level).asSequence()
-                    .flatMap { chunk -> chunk.blockEntities.values.asSequence() }
-                    .filterIsInstance<ObeliskBlockEntity>()
-                    .map { it.toState() }
-            }
-            .toList()
-    }
-
-    fun findObelisk(server: MinecraftServer, obeliskId: UUID): ObeliskBlockEntity? {
-        val indexed = loadedDimensionDrinks[obeliskId]
-        if (indexed != null && indexed.level?.server === server && !indexed.isRemoved) {
-            return indexed
+    override fun listLoaded(server: MinecraftServer): List<ObeliskState> =
+        loadedDimensionDrinks.entries(server).mapNotNull { font ->
+            liveLevel(server, font)?.let { font.toState(it) }
         }
-        return null
+
+    fun findObelisk(server: MinecraftServer, obeliskId: UUID): ObeliskBlockEntity? =
+        loadedDimensionDrinks.get(server, obeliskId)?.takeIf { liveLevel(server, it) != null }
+
+    private fun liveLevel(server: MinecraftServer, font: ObeliskBlockEntity): ServerLevel? {
+        val level = font.level as? ServerLevel ?: return null
+        return level.takeIf { !font.isRemoved && it.server === server && server.getLevel(it.dimension()) === it }
     }
 
     override fun findNearest(level: ServerLevel, center: BlockPos, radiusChunks: Int): ObeliskState? {
@@ -71,6 +85,7 @@ object ObeliskRuntimeService : ObeliskService {
     }
 
     fun findNearestObelisk(level: ServerLevel, center: BlockPos, radiusChunks: Int): ObeliskBlockEntity? {
+        if (!validFontQueryRadius(radiusChunks)) return null
         val centerChunkX = center.x shr 4
         val centerChunkZ = center.z shr 4
         var nearest: ObeliskBlockEntity? = null
@@ -83,7 +98,11 @@ object ObeliskRuntimeService : ObeliskService {
                     .asSequence()
                     .filterIsInstance<ObeliskBlockEntity>()
                     .forEach { obelisk ->
-                        val distance = obelisk.blockPos.distSqr(center)
+                        val pos = obelisk.blockPos
+                        val dx = pos.x.toDouble() - center.x
+                        val dy = pos.y.toDouble() - center.y
+                        val dz = pos.z.toDouble() - center.z
+                        val distance = dx * dx + dy * dy + dz * dz
                         if (distance < nearestDistance) {
                             nearestDistance = distance
                             nearest = obelisk
@@ -95,29 +114,19 @@ object ObeliskRuntimeService : ObeliskService {
         return nearest
     }
 
-    private fun loadedChunks(level: ServerLevel): Sequence<LevelChunk> {
-        val chunkSource = level.chunkSource
-        val center = level.sharedSpawnPos
-        val centerChunkX = center.x shr 4
-        val centerChunkZ = center.z shr 4
-        val radiusChunks = 16
-        return sequence {
-            for (chunkX in (centerChunkX - radiusChunks)..(centerChunkX + radiusChunks)) {
-                for (chunkZ in (centerChunkZ - radiusChunks)..(centerChunkZ + radiusChunks)) {
-                    val chunk = chunkSource.getChunkNow(chunkX, chunkZ) ?: continue
-                    yield(chunk)
-                }
-            }
-        }
-    }
-
     fun registerLoaded(obelisk: ObeliskBlockEntity) {
-        loadedDimensionDrinks[obelisk.obeliskId] = obelisk
+        val level = obelisk.level as? ServerLevel ?: return
+        loadedDimensionDrinks.add(level.server, obelisk.obeliskId, obelisk)
     }
 
     fun unregisterLoaded(obelisk: ObeliskBlockEntity) {
-        loadedDimensionDrinks.remove(obelisk.obeliskId, obelisk)
+        val level = obelisk.level as? ServerLevel ?: return
+        loadedDimensionDrinks.remove(level.server, obelisk.obeliskId, obelisk)
     }
+
+    @JvmStatic
+    @SubscribeEvent
+    fun onServerStopped(event: ServerStoppedEvent) { loadedDimensionDrinks.forget(event.server) }
 
     internal fun ObeliskBlockEntity.toState(level: ServerLevel = this.level as ServerLevel): ObeliskState {
         return ObeliskState(

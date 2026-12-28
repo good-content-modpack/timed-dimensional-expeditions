@@ -24,6 +24,7 @@ import com.mojang.logging.LogUtils
 import net.minecraft.core.BlockPos
 import net.minecraft.resources.ResourceKey
 import net.minecraft.server.MinecraftServer
+import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.level.Level
 import net.minecraftforge.common.MinecraftForge
@@ -43,6 +44,8 @@ internal fun isBoundAetherFall(dimension: String, y: Double, floor: Int, active:
 /** Owns dimensional-font sessions, entry charging, active drain, and safe returns. */
 object RunRegistry : RunService {
     private const val MAX_ACTIVE_SESSIONS = 128
+    private const val UNCLAIMED_ENTRY_TTL = 4 * 60 * 20L
+    internal data class FontInteraction(val message: String, val drank: Boolean = false, val preparing: Boolean = false)
 
     private val logger = LogUtils.getLogger()
     private val backend = RunBackendManager.backend
@@ -60,9 +63,26 @@ object RunRegistry : RunService {
 
     fun get(runId: UUID): RunRecord? = runs[runId]?.deepCopy()
 
+    fun protectsOrigin(font: ObeliskBlockEntity): Boolean = ownedOriginRun(font) != null
+
+    private fun ownedOriginRun(font: ObeliskBlockEntity): RunRecord? {
+        val level = font.level as? ServerLevel ?: return null
+        fun matches(run: RunRecord) = run.ownsOrigin(font.obeliskId, level.dimension(), font.blockPos)
+        return font.activeRunId?.let(runs::get)?.takeIf(::matches) ?: runs.values.firstOrNull(::matches)
+    }
+
     fun snapshot(): List<RunRecord> = runs.values.map(RunRecord::deepCopy)
 
     fun currentRuns(): Collection<RunRecord> = runs.values.map(RunRecord::deepCopy)
+
+    internal data class BossBarRun(val id: UUID, val level: ResourceKey<Level>?, val pos: BlockPos?,
+                                   val fontId: UUID, val players: List<UUID>)
+
+    internal fun bossBarRuns(): List<BossBarRun> = runs.values.mapNotNull(::bossBarRun)
+
+    internal fun bossBarRun(run: RunRecord): BossBarRun? =
+        if (run.state == RunState.ACTIVE && run.activePlayers.isNotEmpty())
+            BossBarRun(run.id, run.originLevelKey, run.originObeliskPos, run.obeliskId, run.activePlayers.toList()) else null
 
     fun isPreparedInstanceReady(templateId: String): Boolean {
         val targetId = CanonicalTargetResolver.targetId(templateId)
@@ -144,11 +164,11 @@ object RunRegistry : RunService {
         }
     }
 
-    fun drinkReturnFont(player: ServerPlayer): String = if (returnPlayer(player)) {
-        "Drinking from return font..."
-    } else {
-        "The return font has nowhere to send you."
-    }
+    fun drinkReturnFont(player: ServerPlayer): String = drinkReturnFontInteraction(player).message
+
+    internal fun drinkReturnFontInteraction(player: ServerPlayer): FontInteraction = if (returnPlayer(player)) {
+        FontInteraction("Drinking from return font...", drank = true)
+    } else FontInteraction("The return font has nowhere to send you.")
 
     fun clearPlayerAssignment(server: MinecraftServer, playerId: UUID): Boolean {
         val record = mutableRunForPlayer(playerId) ?: return false
@@ -165,6 +185,21 @@ object RunRegistry : RunService {
         return RunBeginResult.Accepted(created.toHandle())
     }
 
+    internal fun consoleSmokeEnabled(): Boolean = java.lang.Boolean.getBoolean("bc.pack_test.debug") ||
+        java.lang.Boolean.getBoolean("forge.gameTestServer")
+
+    internal fun beginConsoleSmokeRun(server: MinecraftServer, definitionId: String): RunBeginResult {
+        check(consoleSmokeEnabled()) { "Console smoke is only available to test fixtures" }
+        val created = createRun(server, UUID.randomUUID(), definitionId, null, null, null, consoleSmoke = true)
+            ?: return RunBeginResult.Rejected("Run is unavailable for ${displayName(definitionId)} right now")
+        return RunBeginResult.Accepted(created.toHandle())
+    }
+
+    internal fun closeConsoleSmokeRun(server: MinecraftServer, runId: UUID): Boolean {
+        if (!consoleSmokeEnabled() || runs[runId]?.mayCleanConsoleSmoke() != true) return false
+        return closeRun(server, runId, "console-smoke", successfulCompletion = false)
+    }
+
     override fun finishRun(server: MinecraftServer, runId: UUID): Boolean =
         closeRun(server, runId, "finished", successfulCompletion = true)
 
@@ -174,8 +209,11 @@ object RunRegistry : RunService {
 
     internal fun recordMonsterDeath(server: MinecraftServer, levelKey: ResourceKey<Level>, pos: BlockPos): Boolean = false
 
-    fun activateObelisk(player: ServerPlayer, obelisk: ObeliskBlockEntity, pos: BlockPos): String? {
-        if (!enteringPlayers.add(player.uuid)) return "Your Font entry is already in progress."
+    fun activateObelisk(player: ServerPlayer, obelisk: ObeliskBlockEntity, pos: BlockPos): String? =
+        activateInteraction(player, obelisk, pos).message
+
+    internal fun activateInteraction(player: ServerPlayer, obelisk: ObeliskBlockEntity, pos: BlockPos): FontInteraction {
+        if (!enteringPlayers.add(player.uuid)) return FontInteraction("Your Font entry is already in progress.")
         try {
             return activateObeliskOnce(player, obelisk, pos)
         } finally {
@@ -183,38 +221,36 @@ object RunRegistry : RunService {
         }
     }
 
-    private fun activateObeliskOnce(player: ServerPlayer, obelisk: ObeliskBlockEntity, pos: BlockPos): String? {
+    private fun activateObeliskOnce(player: ServerPlayer, obelisk: ObeliskBlockEntity, pos: BlockPos): FontInteraction {
         if (!obelisk.blockState.`is`(ModBlocks.OBELISK.get()) ||
             !obelisk.blockState.getValue(com.goodcontent.timedexpeditions.content.ObeliskBlock.BOUND)) {
             outcome("font.activate", "rejected", "unbound_origin", originId = obelisk.obeliskId)
-            return "This harvested font is unbound and cannot open an expedition."
+            return FontInteraction("This harvested font is unbound and cannot open an expedition.")
         }
         val current = mutableRunForPlayer(player.uuid)
         if (current != null) {
             outcome("font.activate", "rejected", "already_bound", current.id, obelisk.obeliskId)
             return if (current.obeliskId == obelisk.obeliskId) {
-                "You are already bound to this font."
+                FontInteraction("You are already bound to this font.")
             } else {
-                "You are already bound to another font."
+                FontInteraction("You are already bound to another font.")
             }
         }
 
-        val existing = obelisk.activeRunId?.let(runs::get)
+        val existing = ownedOriginRun(obelisk)
         if (existing != null) {
-            if (existing.state != RunState.ACTIVE) {
+            val initial = existing.state == RunState.ALLOCATED
+            if (!initial && existing.state != RunState.ACTIVE) {
                 outcome("font.join", "deferred", "interrupted_travelers_pending", existing.id, obelisk.obeliskId)
-                return "This dimensional font is waiting for interrupted travelers to reconnect."
+                return FontInteraction("This dimensional font is waiting for interrupted travelers to reconnect.")
             }
-            val joinCost = obelisk.getJoinChargeCost()
-            if (obelisk.chargeStored < joinCost) {
+            val cost = if (initial) obelisk.getStartChargeCost() else obelisk.getJoinChargeCost()
+            if (obelisk.chargeStored < cost) {
                 outcome("font.join", "rejected", "insufficient_charge", existing.id, obelisk.obeliskId)
-                return "The font needs ${joinCost.toInt()} charge to admit another traveler."
+                return FontInteraction("The font needs ${cost.toInt()} charge to admit a traveler.")
             }
-            if (!FontChunkTicketManager.acquire(player.server, existing)) {
-                closeRun(player.server, existing.id, "origin-ticket-unavailable")
-                return "The dimensional font could not keep its origin loaded."
-            }
-            return enterPlayer(player.server, existing, player, obelisk, joinCost)
+            if (obelisk.activeRunId != existing.id) obelisk.setActiveRun(existing.id)
+            return attemptEntry(existing, player, obelisk, cost, initial)
         }
         if (obelisk.activeRunId != null) {
             obelisk.setActiveRun(null)
@@ -222,16 +258,16 @@ object RunRegistry : RunService {
 
         if (runs.size >= MAX_ACTIVE_SESSIONS) {
             outcome("font.activate", "rejected", "session_limit", originId = obelisk.obeliskId)
-            return "Too many dimensional fonts are active right now."
+            return FontInteraction("Too many dimensional fonts are active right now.")
         }
         val templateId = templateIdForDefinition(obelisk.definitionId)
         backend.validateTemplate(player.server, templateId)?.let {
             outcome("font.activate", "rejected", "invalid_template", originId = obelisk.obeliskId)
-            return "Cannot open ${displayName(obelisk.definitionId)}: $it"
+            return FontInteraction("Cannot open ${displayName(obelisk.definitionId)}: $it")
         }
         if (obelisk.chargeStored < obelisk.getStartChargeCost()) {
             outcome("font.activate", "rejected", "insufficient_charge", originId = obelisk.obeliskId)
-            return "The font needs ${obelisk.getStartChargeCost().toInt()} charge to open."
+            return FontInteraction("The font needs ${obelisk.getStartChargeCost().toInt()} charge to open.")
         }
 
         val created = createRun(
@@ -241,21 +277,29 @@ object RunRegistry : RunService {
             originLevelKey = player.serverLevel().dimension(),
             originObeliskPos = pos,
             ownerId = player.uuid
-        ) ?: return "Run is unavailable for ${displayName(obelisk.definitionId)} right now"
+        ) ?: return FontInteraction("Run is unavailable for ${displayName(obelisk.definitionId)} right now")
         obelisk.setActiveRun(created.id)
-        if (!FontChunkTicketManager.acquire(player.server, created)) {
-            closeRun(player.server, created.id, "origin-ticket-unavailable")
-            return "The dimensional font could not keep its origin loaded."
+        return attemptEntry(created, player, obelisk, obelisk.getStartChargeCost(), initial = true)
+    }
+
+    private fun attemptEntry(record: RunRecord, player: ServerPlayer, font: ObeliskBlockEntity,
+                             cost: Double, initial: Boolean): FontInteraction {
+        val server = player.server
+        if (!FontChunkTicketManager.acquire(server, record)) {
+            closeRun(server, record.id, "origin-ticket-unavailable")
+            return FontInteraction("The dimensional font could not keep its origin loaded.")
         }
-        val message = enterPlayer(player.server, created, player, obelisk, obelisk.getStartChargeCost())
-        if (playerRunIds[player.uuid] != created.id) {
-            closeRun(player.server, created.id, "initial-entry-rejected")
+        val result = enterPlayer(server, record, player, font, cost)
+        if (initial && !result.drank && !result.preparing && runs[record.id] === record &&
+            record.activePlayers.isEmpty() && record.pendingPlayers.isEmpty()) {
+            closeRun(server, record.id, "initial-entry-rejected")
         }
-        return message
+        return result
     }
 
     @SubscribeEvent
     fun onServerStarted(event: ServerStartedEvent) {
+        backend.stop(event.server)
         runs.values.toList().forEach { FontChunkTicketManager.release(event.server, it) }
         runs.clear()
         playerRunIds.clear()
@@ -264,7 +308,10 @@ object RunRegistry : RunService {
         FontChunkTicketManager.clearRuntimeState()
         val saved = RunSavedData.get(event.server)
         val restored = restoreRunAssignments(saved.values())
-        restored.retained.forEach { runs[it.id] = it }
+        restored.retained.forEach {
+            FontEventContextResolver.capture(it)
+            runs[it.id] = it
+        }
         playerRunIds.putAll(restored.byPlayer)
         saved.replaceAll(runs.values)
         restored.empty.forEach { record ->
@@ -297,9 +344,12 @@ object RunRegistry : RunService {
         if (event.phase != TickEvent.Phase.END) return
         backend.tick(event.server)
         if (currentGameTime(event.server) % ObeliskConstants.TICKS_PER_SECOND != 0L) return
-        runs.values.toList()
-            .filter { it.state == RunState.ACTIVE }
-            .forEach { tickActiveRun(event.server, it) }
+        val now = currentGameTime(event.server)
+        runs.values.toList().forEach { record ->
+            if (record.state == RunState.ACTIVE) tickActiveRun(event.server, record)
+            else if (record.state == RunState.ALLOCATED && record.activePlayers.isEmpty() && record.pendingPlayers.isEmpty() &&
+                now - record.createdGameTime >= UNCLAIMED_ENTRY_TTL) closeRun(event.server, record.id, "unclaimed-entry-timeout")
+        }
     }
 
     @SubscribeEvent
@@ -370,6 +420,7 @@ object RunRegistry : RunService {
 
     @SubscribeEvent
     fun onServerStopping(event: ServerStoppingEvent) {
+        backend.stop(event.server)
         // A clean restart is a pause, not an extraction. Save every participant as
         // pending and release runtime tickets without destroying the recorded site.
         runs.values.forEach { record ->
@@ -401,7 +452,8 @@ object RunRegistry : RunService {
         definitionId: String,
         originLevelKey: ResourceKey<Level>?,
         originObeliskPos: BlockPos?,
-        ownerId: UUID?
+        ownerId: UUID?,
+        consoleSmoke: Boolean = false
     ): RunRecord? {
         if (runs.size >= MAX_ACTIVE_SESSIONS) return null
         val runId = UUID.randomUUID()
@@ -436,11 +488,11 @@ object RunRegistry : RunService {
             backendLevelKey = active.handle.backendLevelKey,
             backendSiteCenter = active.handle.siteCenter,
             backendSiteBounds = active.handle.siteBounds,
-            spawnPos = active.spawnPos.takeIf { it != BlockPos.ZERO }
-                ?: ready.spawnPos.takeIf { it != BlockPos.ZERO },
+            spawnPos = (active.spawnPos ?: ready.spawnPos)?.immutable(),
             createdGameTime = now,
             updatedGameTime = now,
-            state = RunState.ALLOCATED
+            state = RunState.ALLOCATED,
+            consoleSmoke = consoleSmoke
         ).also {
             runs[it.id] = it
             RunSavedData.get(server).upsert(it)
@@ -453,10 +505,10 @@ object RunRegistry : RunService {
         player: ServerPlayer,
         chargeSource: ObeliskBlockEntity,
         entryCost: Double
-    ): String {
+    ): FontInteraction {
         val handle = activeHandle(server, record) ?: run {
             outcome("font.entry", "rejected", "destination_unavailable", record.id, record.obeliskId)
-            return "The dimensional font destination is unavailable."
+            return FontInteraction("The dimensional font destination is unavailable.")
         }
         val companionSource = player.serverLevel()
         val companionSourcePos = player.position()
@@ -471,10 +523,10 @@ object RunRegistry : RunService {
                     RunSavedData.get(server).upsert(record)
                     outcome("font.entry", "rollback_requested", "charge_changed", record.id, record.obeliskId)
                     if (settleReturn(player, record, disqualify = true, reportEvent = false, reason = "unpaid-entry-return")) {
-                        return "The font no longer has enough charge. You were returned to its origin."
+                        return FontInteraction("The font no longer has enough charge. You were returned to its origin.")
                     }
                     persistOrClose(server, record, "unpaid-entry-pending")
-                    return "The font no longer has enough charge. Your return is saved; use /font return when the origin is available."
+                    return FontInteraction("The font no longer has enough charge. Your return is saved; use /font return when the origin is available.")
                 }
                 record.activePlayers += player.uuid
                 record.participants += player.uuid
@@ -484,18 +536,28 @@ object RunRegistry : RunService {
                 record.updatedGameTime = currentGameTime(server)
                 playerRunIds[player.uuid] = record.id
                 refreshSpawnPos(server, record)
+                FontEventContextResolver.capture(record)
                 RunSavedData.get(server).upsert(record)
                 totalEntries++
                 if (com.goodcontent.timedexpeditions.PlaytestDiagnostics.LOG.enabled("lifecycle"))
                     com.goodcontent.timedexpeditions.diagnostics.FeatureTelemetry.entry(com.goodcontent.timedexpeditions.PlaytestDiagnostics.LOG, playerContext(player), record.id, true)
-                FontCompanions.onEnter(player, companionSource, companionSourcePos)
-                postFontEnterEvent(player, record)
-                "Drinking from ${displayName(record.definitionId)}..."
+                try {
+                    FontCompanions.onEnter(player, companionSource, companionSourcePos)
+                } catch (failure: Exception) {
+                    logger.error("Companions failed to join committed Font run {}", record.id, failure)
+                }
+                try {
+                    postFontEnterEvent(player, record)
+                } catch (failure: Exception) {
+                    logger.error("Post-entry event failed for committed Font run {}", record.id, failure)
+                }
+                FontInteraction("Drinking from ${displayName(record.definitionId)}...", drank = true)
             }
+            is EnterRunResult.Preparing -> FontInteraction(result.detail, preparing = true)
             is EnterRunResult.Rejected -> {
                 if (com.goodcontent.timedexpeditions.PlaytestDiagnostics.LOG.enabled("lifecycle"))
                     com.goodcontent.timedexpeditions.diagnostics.FeatureTelemetry.entry(com.goodcontent.timedexpeditions.PlaytestDiagnostics.LOG, playerContext(player), record.id, false)
-                "The dimensional font destination is unavailable: ${result.reason}"
+                FontInteraction("The dimensional font destination is unavailable: ${result.reason}")
             }
         }
     }
@@ -617,7 +679,7 @@ object RunRegistry : RunService {
         val handle = activeHandle(server, record) ?: return
         record.backendSiteCenter = handle.siteCenter.immutable()
         record.backendSiteBounds = handle.siteBounds
-        handle.spawnPos?.takeIf { it != BlockPos.ZERO }?.let { record.spawnPos = it.immutable() }
+        handle.spawnPos?.let { record.spawnPos = it.immutable() }
     }
 
     private fun postFontEnterEvent(player: ServerPlayer, record: RunRecord) {

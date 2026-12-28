@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ class ProductionHarnessIsolationTest(unittest.TestCase):
         self.scripts.mkdir()
         for script in {*(args[0] for args in LAUNCHES), "isolated_prod_harness.sh"}:
             shutil.copyfile(SCRIPTS / script, self.scripts / script)
+        shutil.copyfile(SCRIPTS.parent / "gradle.properties", self.root / "gradle.properties")
         self.runs = self.root / "runs"
         self.runs.mkdir()
         self.server = self.root / "prod-run/server"
@@ -56,6 +58,8 @@ class ProductionHarnessIsolationTest(unittest.TestCase):
             path = self.root / file
             path.write_text(file, encoding="utf-8")
             self.env[file] = str(path)
+            if file in {"FONT_JAR_PATH", "CROSS_MOD_FIXES_JAR_PATH", "ENGINE_JAR_PATH", "FORGE_INSTALLER_PATH"}:
+                self.env[file.replace("_PATH", "_SHA256")] = hashlib.sha256(path.read_bytes()).hexdigest()
         self.stub("curl", "exit 97\n")
         self.stub("java", "exit 98\n")
 
@@ -106,7 +110,8 @@ class ProductionHarnessIsolationTest(unittest.TestCase):
 
     def install_console_stub(self):
         self.stub("java", r'''
-[[ "$#" = 3 && "$1" = -jar && "$2" = "$FORGE_INSTALLER_PATH" && "$3" = --installServer ]]
+[[ "$#" = 3 && "$1" = -jar && "$2" = "$PWD/forge-installer.jar" && "$3" = --installServer ]]
+cmp -- "$2" "$FORGE_INSTALLER_PATH"
 [[ "$PWD" = "$TMPDIR"/timed-expeditions-* && ! -e world ]]
 printf 'fresh installer\n' > user_jvm_args.txt
 cat > run.sh <<'STUB'
@@ -118,7 +123,7 @@ printf 'owned synthetic lock\n' > world/session.lock
 printf 'Done (stub)\n'
 if grep -q 'instanceddimensions.benchmark=true' user_jvm_args.txt && [[ -z "${SKIP_BENCHMARK:-}" ]]; then
   grep -q '^\-Dinstanceddimensions.benchmark.counts=1,5,10,20$' user_jvm_args.txt
-  printf '{"stub":true}\n' > benchmark.json
+  printf '{"stub":true,"counts":[1,5,10,20]}\n' > benchmark.json
 fi
 read -r command
 [[ "$command" = stop ]]
@@ -145,8 +150,9 @@ STUB
             self.assertEqual((run / "mods/timed-dimensional-expeditions.jar").read_text(), "FONT_JAR_PATH")
             self.assertEqual((run / "mods/c2mef.jar").exists(), launched[1] != "without-c2mef")
             if launched[0] == "prod_instance_benchmark.sh":
-                self.assertEqual(json.loads((run / "benchmark.json").read_text()), {"stub": True})
+                self.assertEqual(json.loads((run / "benchmark.json").read_text()), {"stub": True, "counts": [1, 5, 10, 20]})
                 self.assertIn(str(run / "benchmark.json"), result.stdout)
+                self.assertEqual((run / "user_jvm_args.txt").read_text(), "fresh installer\n")
             else:
                 self.assertFalse((run / "benchmark.json").exists())
         self.assertEqual(len(run_directories), len(LAUNCHES))

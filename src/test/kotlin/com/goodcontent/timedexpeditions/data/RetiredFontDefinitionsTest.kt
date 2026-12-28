@@ -28,6 +28,9 @@ class RetiredFontDefinitionsTest {
         assertTrue(RetiredFontDefinitions.isRetired("custom", null, "rats:ratlantis"))
         assertTrue(RetiredFontDefinitions.isRetired(" ratlantis ", null, null))
         assertTrue(RetiredFontDefinitions.isRetired("custom", " ratlantis ", null))
+        assertTrue(RetiredFontDefinitions.isRetired(" rats:ratlantis ", " ", null))
+        assertTrue(RetiredFontDefinitions.isRetired("rats:ratlantis", null, "\t"))
+        assertFalse(RetiredFontDefinitions.isRetired("rats:ratlantis", null, "minecraft:overworld"))
     }
 
     @Test

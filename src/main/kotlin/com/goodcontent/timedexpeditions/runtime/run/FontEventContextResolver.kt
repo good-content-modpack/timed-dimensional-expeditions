@@ -21,11 +21,16 @@ internal object FontEventContextResolver {
         ResourceLocation("minecraft", "overworld") to ResourceLocation("minecraft", "stone")
     )
 
-    fun resolve(record: RunRecord): FontEventContext? {
+    fun capture(record: RunRecord, configured: (String) -> ResourceLocation? = ::configuredAggregate) {
+        if (record.eventContextCaptured || record.backendLevelKey == null) return
+        record.eventAggregate = resolve(record, configured)?.aggregateId
+        record.eventContextCaptured = true
+    }
+
+    fun resolve(record: RunRecord, configured: (String) -> ResourceLocation? = ::configuredAggregate): FontEventContext? {
         val targetDimension = record.backendLevelKey ?: return null
-        val aggregateId = configuredAggregate(record.definitionId)
-            ?: aggregateFor(targetDimension.location())
-            ?: return null
+        val aggregateId = (if (record.eventContextCaptured) record.eventAggregate
+            else configured(record.definitionId) ?: aggregateFor(targetDimension.location())) ?: return null
         return FontEventContext(
             definitionId = definitionLocation(record.definitionId) ?: return null,
             targetDimension = targetDimension,

@@ -1,6 +1,15 @@
 package com.goodcontent.timedexpeditions.worldgen
 
+import com.goodcontent.timedexpeditions.trade.TestMinecraftBootstrap
+import com.goodcontent.timedexpeditions.worldgen.village.ChanceLegacySinglePoolElement
 import com.goodcontent.timedexpeditions.worldgen.village.VillageShrinePools
+import net.minecraft.core.BlockPos
+import net.minecraft.nbt.NbtIo
+import net.minecraft.nbt.NbtOps
+import net.minecraft.resources.ResourceLocation
+import net.minecraft.util.RandomSource
+import net.minecraft.world.level.levelgen.structure.pools.EmptyPoolElement
+import net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.Tag
 import net.minecraft.nbt.TagParser
@@ -8,6 +17,7 @@ import kotlin.math.pow
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class VillageFontShrineTest {
@@ -134,10 +144,62 @@ class VillageFontShrineTest {
         assertTrue(sampledRate in 0.18..0.22, "Deterministic shrine sampling should stay close to 1 shrine per 5 villages, observed=$sampledRate")
     }
 
+    @Test fun `zero chance never places and full chance always places`() {
+        TestMinecraftBootstrap.bootstrap()
+        val key = ResourceLocation("timed_expeditions", "village/font_shrine")
+        val projection = StructureTemplatePool.Projection.RIGID
+        val zero = ChanceLegacySinglePoolElement(key, 0f, projection)
+        val full = ChanceLegacySinglePoolElement(key, 1f, projection)
+        val zeroRoll = object : net.minecraft.world.level.levelgen.LegacyRandomSource(0L) {
+            override fun nextFloat() = 0f
+        }
+        val highRoll = object : net.minecraft.world.level.levelgen.LegacyRandomSource(0L) {
+            override fun nextFloat() = Math.nextDown(1f)
+        }
+        assertTrue(ChanceLegacySinglePoolElement.selectForAssembly(listOf(zero), zeroRoll).isEmpty())
+        assertEquals(listOf(full), ChanceLegacySinglePoolElement.selectForAssembly(listOf(full), highRoll))
+        assertFalse(zero.placesLegacyPiece(0L, BlockPos.ZERO))
+        assertTrue(full.placesLegacyPiece(0L, BlockPos.ZERO))
+    }
+
+    @Test fun `assembly rejects before reserving a lot and serializes accepted pieces as unconditional`() {
+        TestMinecraftBootstrap.bootstrap()
+        val id = VillageShrinePools.TARGETS.first().templateId
+        val ordinary = EmptyPoolElement.INSTANCE
+        val candidate = ChanceLegacySinglePoolElement(id, 0.5f, StructureTemplatePool.Projection.RIGID)
+        val weighted = listOf(candidate, ordinary, candidate)
+        fun select(seed: Long) = ChanceLegacySinglePoolElement.selectForAssembly(weighted, RandomSource.create(seed))
+        val decisions = (0L until 256L).map { select(it * 1_000_003L) }
+        assertTrue(decisions.any { it == listOf(ordinary) })
+        val accepted = decisions.first { it.size == 3 }
+        assertEquals(ordinary, accepted[1])
+        val chosen = accepted[0] as ChanceLegacySinglePoolElement
+        assertTrue(chosen === accepted[2], "Weighted copies must not roll independently")
+        assertEquals(1.0f, chosen.placementChance)
+        assertEquals(0.5f, candidate.placementChance, "Shared pool element must not be mutated")
+        val restored = roundTrip(chosen)
+        assertTrue(chosen.placesLegacyPiece(3L, BlockPos(14, 60, 8)))
+        assertTrue(restored.placesLegacyPiece(3L, BlockPos(14, 60, 8)))
+        val legacy = roundTrip(candidate)
+        val origins = (0 until 128).map { BlockPos(it * 16 + 14, 60, 8) }
+        assertEquals(origins.map { candidate.placesLegacyPiece(3L, it) }, origins.map { legacy.placesLegacyPiece(3L, it) })
+        assertEquals(setOf(true, false), origins.map { legacy.placesLegacyPiece(3L, it) }.toSet())
+    }
+
+    private fun roundTrip(element: ChanceLegacySinglePoolElement): ChanceLegacySinglePoolElement {
+        val codec = ChanceLegacySinglePoolElement.CODEC
+        val tag = codec.encodeStart(NbtOps.INSTANCE, element).result().orElseThrow()
+        return codec.parse(NbtOps.INSTANCE, tag).result().orElseThrow()
+    }
+
     private fun loadShrineTemplate(): CompoundTag {
-        val resource = javaClass.classLoader.getResource("data/timed_expeditions/structures/village/font_shrine.snbt")
-            ?: error("Missing village shrine template")
-        return TagParser.parseTag(resource.readText())
+        val resources = javaClass.classLoader
+        val base = "data/timed_expeditions/structures/village/font_shrine"
+        val source = resources.getResource("$base.snbt") ?: error("Missing shrine authoring source")
+        val binary = resources.getResourceAsStream("$base.nbt")?.use(NbtIo::readCompressed)
+            ?: error("Missing compressed runtime shrine template")
+        assertEquals(TagParser.parseTag(source.readText()), binary, "Runtime NBT must match the authored SNBT")
+        return binary
     }
 
     private fun loadTemplateState(root: CompoundTag): Map<BlockPos3, BlockStateData> {

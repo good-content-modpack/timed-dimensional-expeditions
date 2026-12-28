@@ -10,6 +10,7 @@ import java.util.UUID
 interface ObeliskService {
     fun getState(server: MinecraftServer, obeliskId: UUID): ObeliskState?
     fun listLoaded(server: MinecraftServer): List<ObeliskState>
+    /** Looks only in loaded chunks. Radii outside 0..32 are rejected with no lookup. */
     fun findNearest(level: ServerLevel, center: BlockPos, radiusChunks: Int = 8): ObeliskState?
     fun getDefinition(definitionId: String): ObeliskDefinitionState?
     fun listDefinitions(): List<ObeliskDefinitionState>

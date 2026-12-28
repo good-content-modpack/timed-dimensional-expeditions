@@ -2,8 +2,10 @@ package com.goodcontent.timedexpeditions.runtime.run
 
 import com.goodcontent.timedexpeditions.runtime.backend.SiteBounds
 import net.minecraft.core.BlockPos
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -78,6 +80,17 @@ class RunRecordSerializationTest {
     }
 
     @Test
+    fun consoleSmokeCleanupRequiresExplicitOwnershipAndNoPlayerAssignments() {
+        val ordinary = RunRecord(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), "end", "end")
+        assertFalse(ordinary.mayCleanConsoleSmoke(), "Originless is not synonymous with test-owned")
+        val smoke = assertNotNull(RunRecord.fromTag(ordinary.copy(consoleSmoke = true).toTag()))
+        assertTrue(smoke.mayCleanConsoleSmoke())
+        smoke.pendingPlayers += UUID.randomUUID()
+        assertFalse(smoke.mayCleanConsoleSmoke())
+        assertFalse(ordinary.copy(consoleSmoke = true, originObeliskPos = BlockPos.ZERO).mayCleanConsoleSmoke())
+    }
+
+    @Test
     fun fromTagRejectsInvalidIds() {
         val badTag = net.minecraft.nbt.CompoundTag().apply {
             putString("id", "bad")
@@ -86,6 +99,29 @@ class RunRecordSerializationTest {
             putString("definition_id", "end")
         }
         assertNull(RunRecord.fromTag(badTag))
+    }
+
+    @Test
+    fun zeroArrivalIsDistinctFromUnresolvedAndSurvivesSave() {
+        val run = RunRecord(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), "nether", "nether")
+        assertNull(RunRecord.fromTag(run.toTag())?.spawnPos)
+        run.spawnPos = BlockPos.ZERO
+        assertEquals(BlockPos.ZERO, RunRecord.fromTag(run.toTag())?.spawnPos)
+        assertEquals(BlockPos.ZERO, com.goodcontent.timedexpeditions.runtime.backend.PreparedSiteStatus.Ready(BlockPos.ZERO).spawnPos)
+    }
+
+    @Test
+    fun bossBarProjectionSkipsInactiveAndEmptyRunsAndOwnsItsPlayerSnapshot() {
+        val run = RunRecord(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), "nether", "nether")
+        val player = UUID.randomUUID()
+        run.activePlayers += player
+        assertNull(RunRegistry.bossBarRun(run))
+        run.state = RunState.ACTIVE
+        val presentation = assertNotNull(RunRegistry.bossBarRun(run))
+        assertEquals(run.obeliskId, presentation.fontId)
+        run.activePlayers.clear()
+        assertEquals(listOf(player), presentation.players)
+        assertNull(RunRegistry.bossBarRun(run))
     }
 
     @Test

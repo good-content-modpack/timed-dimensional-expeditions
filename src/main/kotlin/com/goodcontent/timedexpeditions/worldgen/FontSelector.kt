@@ -15,6 +15,7 @@ object FontSelector {
         .sortedBy(ObeliskDefinition::id)
 
     fun select(definitions: Iterable<ObeliskDefinition>, unitSample: Double): ObeliskDefinition? {
+        require(!unitSample.isNaN()) { "Font selection sample cannot be NaN" }
         val eligible = eligible(definitions)
         if (eligible.isEmpty()) return null
         val scale = eligible.maxOf(ObeliskDefinition::worldgenWeight)
@@ -49,13 +50,14 @@ object FontSelector {
         domainSeed(worldSeed, ChunkPos(chunkX, chunkZ), domain)
 
     private fun domainSeed(worldSeed: Long, chunk: ChunkPos, domain: Long): Long {
-        var value = worldSeed xor domain
-        value = value xor (chunk.x.toLong() * -7046029254386353131L)
-        value = value xor (chunk.z.toLong() * -4658895280553007687L)
-        value = value xor (value ushr 30)
-        value *= -4658895280553007687L
-        value = value xor (value ushr 27)
-        value *= -7723592293110705685L
+        // Preserve the full signed coordinates before mixing; XORing independent products
+        // made mirrored odd/odd pairs share both their layout and definition draws.
+        return mixSeed(worldSeed xor domain xor mixSeed(chunk.toLong()))
+    }
+
+    private fun mixSeed(seed: Long): Long {
+        var value = (seed xor (seed ushr 30)) * -4658895280553007687L
+        value = (value xor (value ushr 27)) * -7723592293110705685L
         return value xor (value ushr 31)
     }
 }

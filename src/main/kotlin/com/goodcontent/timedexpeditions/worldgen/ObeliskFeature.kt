@@ -2,7 +2,6 @@ package com.goodcontent.timedexpeditions.worldgen
 
 import com.mojang.serialization.Codec
 import com.goodcontent.timedexpeditions.ObeliskConstants
-import com.goodcontent.timedexpeditions.content.ObeliskBlockEntity
 import com.goodcontent.timedexpeditions.data.ObeliskDataManager
 import com.goodcontent.timedexpeditions.data.ObeliskDefinition
 import com.goodcontent.timedexpeditions.registry.ModBlocks
@@ -133,10 +132,12 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
         ): List<BlockPos> {
             if (level.dimension() != Level.OVERWORLD) return emptyList()
             val feature = ObeliskFeature(NoneFeatureConfiguration.CODEC)
+            val anchors = generatedSiteAnchorsForChunkRangeForTests(minChunkX, maxChunkX, minChunkZ, maxChunkZ)
+                .associateWith { feature.resolveSlicedAltar(level, it) }
             val placedFonts = mutableListOf<BlockPos>()
             for (chunkX in minChunkX..maxChunkX) {
                 for (chunkZ in minChunkZ..maxChunkZ) {
-                    placedFonts += feature.generatePlacedSitesForChunkForTests(level, ChunkPos(chunkX, chunkZ))
+                    placedFonts += feature.generatePlacedSitesForChunkForTests(level, ChunkPos(chunkX, chunkZ), anchors)
                 }
             }
             return placedFonts
@@ -188,10 +189,8 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             val definition = feature.pickDeterministicObelisk(RandomSource.create(siteSeed)) ?: return null
             val center = BlockPos(centerX, level.maxBuildHeight - TERRAIN_SCAN_UP - 2, centerZ)
             val site = feature.buildSite(level, center, definition, siteSeed, chunk) ?: return null
-            if (feature.isInsideChunk(site.fontPos, chunk) && level.ensureCanWrite(site.fontPos)) {
-                placeGeneratedFont(level, site, definition)
-            }
-            return if (site.placedInChunk || feature.isInsideChunk(site.fontPos, chunk)) site.fontPos else null
+            val placed = if (site.ownsFont) placeGeneratedFont(level, site, definition) else site.placedInChunk
+            return site.fontPos.takeIf { placed }
         }
 
         fun placeStructureSiteForBox(
@@ -217,6 +216,7 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
         ): Boolean {
             val definition = ObeliskDataManager.getObelisk(definitionId) ?: return false
             val feature = ObeliskFeature(NoneFeatureConfiguration.CODEC)
+            val altar = feature.resolveSlicedAltar(level, center) ?: return false
             var placedAny = false
             val minChunkX = Math.floorDiv(center.x - SITE_MAX_BLOCK_RADIUS, 16)
             val maxChunkX = Math.floorDiv(center.x + SITE_MAX_BLOCK_RADIUS, 16)
@@ -233,7 +233,7 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
                         level.maxBuildHeight - 1,
                         chunk.maxBlockZ
                     )
-                    placedAny = feature.placeStructureSiteBox(level, center, definition, siteSeed, box, chunk) != null || placedAny
+                    placedAny = feature.placeStructureSiteBox(level, center, definition, siteSeed, box, chunk, altar) != null || placedAny
                 }
             }
             return placedAny
@@ -259,13 +259,14 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
         private fun shouldMaterializeSite(cellX: Int, cellZ: Int): Boolean =
             shouldGenerateSite(cellX, cellZ)
 
-        private fun normalizeAltarCenter(level: LevelAccessor, center: BlockPos): BlockPos? {
+        private fun normalizeAltarCenter(level: LevelAccessor, center: BlockPos,
+                                         scan: (Int, Int, Int) -> Int? = { x, z, top -> findSurfaceY(level, x, z, top, 1) }): BlockPos? {
             var highestSurface = center.y
             for (dx in -ALTAR_RADIUS..ALTAR_RADIUS) {
                 for (dz in -ALTAR_RADIUS..ALTAR_RADIUS) {
                     val x = center.x + dx
                     val z = center.z + dz
-                    val surfaceY = findSurfaceY(level, x, z, center.y + ALTAR_MAX_FOUNDATION_DROP, 1) ?: return null
+                    val surfaceY = scan(x, z, center.y + ALTAR_MAX_FOUNDATION_DROP) ?: return null
                     highestSurface = maxOf(highestSurface, surfaceY)
                 }
             }
@@ -274,10 +275,7 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
 
         private fun findChunkLocalAltarCenter(level: LevelAccessor, origin: BlockPos, chunk: ChunkPos): BlockPos? =
             findNearestViableAltarCenter(level, origin, origin.y + ALTAR_MAX_FOUNDATION_DROP) { candidate ->
-                candidate.x >= chunk.minBlockX &&
-                    candidate.x <= chunk.maxBlockX &&
-                    candidate.z >= chunk.minBlockZ &&
-                    candidate.z <= chunk.maxBlockZ
+                isInsideChunkBounds(candidate, chunk) && isChunkInterior(candidate, ALTAR_CENTER_CHUNK_MARGIN)
             }
 
         private fun findNearestViableAltarCenter(
@@ -286,24 +284,35 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             maxScanY: Int,
             allowed: (BlockPos) -> Boolean
         ): BlockPos? {
-            val valid = altarCandidateOffsets().asSequence()
-                .map { (dx, dz) -> BlockPos(origin.x + dx, origin.y, origin.z + dz) }
-                .filter(allowed)
-                .mapNotNull { candidate ->
-                    val surfaceY = findSurfaceY(level, candidate.x, candidate.z, maxScanY, 1) ?: return@mapNotNull null
-                    val base = BlockPos(candidate.x, surfaceY, candidate.z)
-                    val normalized = normalizeAltarCenter(level, base) ?: return@mapNotNull null
-                    val surface = altarSurfaceMap(level, normalized) ?: return@mapNotNull null
-                    if (!canPlaceElevatedAltarAndFont(level, normalized, surface)) return@mapNotNull null
-                    normalized
+            val surfaces = HashMap<Triple<Int, Int, Int>, Int?>()
+            fun scan(x: Int, z: Int, top: Int): Int? {
+                val key = Triple(x, z, top)
+                if (!surfaces.containsKey(key)) surfaces[key] = findSurfaceY(level, x, z, top, 1)
+                return surfaces[key]
+            }
+            var bestEdge: BlockPos? = null
+            for (group in ALTAR_SEARCH_GROUPS) {
+                var bestInterior: BlockPos? = null
+                var edgeThisDistance: BlockPos? = null
+                for ((dx, dz) in group) {
+                    val candidate = origin.offset(dx, 0, dz)
+                    if (!allowed(candidate)) continue
+                    val interior = isChunkInterior(candidate, ALTAR_RADIUS)
+                    if (!interior && bestEdge != null) continue
+                    val surfaceY = scan(candidate.x, candidate.z, maxScanY) ?: continue
+                    val normalized = normalizeAltarCenter(level, candidate.atY(surfaceY), ::scan) ?: continue
+                    val surface = altarSurfaceMap(level, normalized, ::scan) ?: continue
+                    if (!canPlaceElevatedAltarAndFont(level, normalized, surface)) continue
+                    if (interior && (bestInterior == null || normalized.y < bestInterior.y)) bestInterior = normalized
+                    if (!interior && (edgeThisDistance == null || normalized.y < edgeThisDistance.y)) edgeThisDistance = normalized
                 }
-                .toList()
-            val ordering = compareBy<BlockPos> { abs(it.x - origin.x) + abs(it.z - origin.z) }.thenBy { it.y }
-            return valid
-                .filter { isChunkInterior(it, ALTAR_RADIUS) }
-                .minWithOrNull(ordering)
-                ?: valid.minWithOrNull(ordering)
+                if (bestInterior != null) return bestInterior
+                if (bestEdge == null) bestEdge = edgeThisDistance
+            }
+            return bestEdge
         }
+
+        private val ALTAR_SEARCH_GROUPS by lazy { altarCandidateOffsets().groupBy { abs(it.first) + abs(it.second) }.toSortedMap().values }
 
         private fun altarCandidateOffsets(): List<Pair<Int, Int>> {
             val offsets = mutableListOf(0 to 0)
@@ -374,16 +383,8 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             return (base * multiplier).coerceIn(base, 1_000_000.0).roundToInt().toDouble()
         }
 
-        private fun placeGeneratedFont(level: LevelAccessor, site: BuiltSite, definition: ObeliskDefinition): Boolean {
-            if (!level.setBlock(site.fontPos, ModBlocks.OBELISK.get().defaultBlockState()
-                    .setValue(com.goodcontent.timedexpeditions.content.ObeliskBlock.BOUND, true), 3)) return false
-            val font = level.getBlockEntity(site.fontPos) as? ObeliskBlockEntity ?: return false
-            font.setDefinition(definition.id)
-            font.setGeneratedMaxCharge(site.maxCharge)
-            font.fillToCapacity()
-            font.syncToClients()
-            return true
-        }
+        private fun placeGeneratedFont(level: LevelAccessor, site: BuiltSite, definition: ObeliskDefinition): Boolean =
+            GeneratedFontPlacement.place(level, site.fontPos, definition.id, site.maxCharge, 3)
 
         private fun planTiles(level: LevelAccessor, center: BlockPos, palette: CultivationPalette, random: RandomSource): Map<TileCoord, TilePlan> {
             val radius = MIN_TILE_RADIUS + random.nextInt(MAX_TILE_RADIUS - MIN_TILE_RADIUS + 1)
@@ -1439,7 +1440,6 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             random: RandomSource
         ) {
             if (palette.trophies.isEmpty()) return
-            if (placeFallbackCourtTrophy(setBlock, altarCenter, palette, random)) return
             val courtCandidates = layout.groundByColumn.values
                 .filter { ground ->
                     when (layout.zoneFor(ground, altarCenter)) {
@@ -1455,40 +1455,25 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
                 if (placeReliquaryTrophyStructure(level, setBlock, ground, palette, pathColumns, random)) {
                     return
                 }
-                val trophy = palette.trophy(random) ?: return
-                if (level.getBlockState(ground.above()).`is`(ModBlocks.OBELISK.get()) || level.getBlockState(ground.above(2)).`is`(ModBlocks.OBELISK.get())) continue
-                if (!setBlock(ground, generatedState(palette.structure(random), ground), 3)) continue
-                if (!setBlock(ground.above(), generatedState(Blocks.WAXED_EXPOSED_CUT_COPPER, ground.above()), 3)) continue
-                if (setBlock(ground.above(2), generatedState(trophy, ground.above(2)), 3)) {
-                    return
-                }
+            }
+            // Fall back only to another actual court column with safe headroom and support.
+            val fallback = palette.trophy(random) ?: return
+            for (ground in courtCandidates) {
+                if (columnKey(ground) !in pathColumns && placeTrophyPlinth(level, setBlock, ground, fallback)) return
             }
         }
 
-        private fun placeFallbackCourtTrophy(
-            setBlock: (BlockPos, BlockState, Int) -> Boolean,
-            altarCenter: BlockPos,
-            palette: CultivationPalette,
-            random: RandomSource
-        ): Boolean {
-            val trophy = palette.trophy(random) ?: return false
-            val baseY = altarCenter.y - 2
-            val candidates = listOf(
-                altarCenter.offset(6, 0, 6),
-                altarCenter.offset(-6, 0, 6),
-                altarCenter.offset(6, 0, -6),
-                altarCenter.offset(-6, 0, -6)
-            )
-            for (candidate in candidates) {
-                val base = BlockPos(candidate.x, baseY, candidate.z)
-                if (!setBlock(base, generatedState(palette.structure(random), base), 3)) continue
-                val plinth = base.above()
-                if (!setBlock(plinth, generatedState(Blocks.WAXED_EXPOSED_CUT_COPPER, plinth), 3)) continue
-                val display = base.above(2)
-                if (setBlock(display, generatedState(trophy, display), 3)) {
-                    return true
-                }
-            }
+        private fun placeTrophyPlinth(level: LevelAccessor, setBlock: (BlockPos, BlockState, Int) -> Boolean,
+                                     ground: BlockPos, trophy: Block): Boolean {
+            val plinth = ground.above()
+            val top = ground.above(2)
+            if (level.isOutsideBuildHeight(top) || !isSupportedGround(level, ground, level.getBlockState(ground)) ||
+                !canReplaceDecoration(level, plinth) || !canReplaceDecoration(level, top)) return false
+            val before = level.getBlockState(plinth)
+            if (!setBlock(plinth, generatedState(Blocks.WAXED_EXPOSED_CUT_COPPER, plinth), 3)) return false
+            val state = generatedState(resolveDecorDisplayBlock(trophy), top)
+            if (state.canSurvive(level, top) && setBlock(top, state, 3)) return true
+            setBlock(plinth, before, 3)
             return false
         }
 
@@ -1517,11 +1502,22 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             radius: Int,
             random: RandomSource
         ) {
-            if (!isWetBiome(level, center) { pos -> isInsideChunkBounds(pos, chunk) }) return
-            repeat(96) {
-                val rough = center.offset(random.nextInt(radius * 2 + 1) - radius, 0, random.nextInt(radius * 2 + 1) - radius)
+            val minX = maxOf(chunk.minBlockX, center.x - radius)
+            val maxX = minOf(chunk.maxBlockX, center.x + radius)
+            val minZ = maxOf(chunk.minBlockZ, center.z - radius)
+            val maxZ = minOf(chunk.maxBlockZ, center.z + radius)
+            if (minX > maxX || minZ > maxZ) return
+            val width = maxX - minX + 1
+            val depth = maxZ - minZ + 1
+            val total = (radius * 2 + 1) * (radius * 2 + 1)
+            val target = 96 * width * depth
+            val attempts = target / total + if (random.nextInt(total) < target % total) 1 else 0
+            repeat(attempts) {
+                val rough = BlockPos(minX + random.nextInt(width), center.y, minZ + random.nextInt(depth))
                 val ground = terrainGroundInChunk(level, rough, chunk, center.y + 8, 1) ?: return@repeat
-                placeWetOvergrowthAt(level, setBlock, ground, random)
+                if (isWetBiome(level, ground) { pos -> isInsideChunkBounds(pos, chunk) }) {
+                    placeWetOvergrowthAt(level, setBlock, ground, random)
+                }
             }
         }
 
@@ -1861,7 +1857,7 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             if (state.hasProperty(BlockStateProperties.ATTACH_FACE)) {
                 state = state.setValue(BlockStateProperties.ATTACH_FACE, AttachFace.WALL)
             }
-            return setBlock(pos, state, 3)
+            return state.canSurvive(level, pos) && setBlock(pos, state, 3)
         }
 
         private fun terrainGroundNear(level: LevelAccessor, rough: BlockPos, maxY: Int, clearance: Int): BlockPos? {
@@ -2001,7 +1997,7 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             if (!canUseTileGround(level, base, 4)) return false
             if (!canPlaceTrophyColumn(level, base, pathColumns)) return false
             val trophy = palette.trophy(random) ?: return false
-            placeGround(level, setBlock, base, palette.structure(random))
+            if (!placeTrophyPlinth(level, setBlock, base, trophy)) return false
             listOf(Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST).forEach { direction ->
                 val arm = base.relative(direction)
                 if (canUseTileGround(level, arm, 2)) {
@@ -2009,8 +2005,6 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
                     placeSupportedAbove(level, setBlock, arm.above(), palette.decoration(random))
                 }
             }
-            placeSupportedAbove(level, setBlock, base.above(), Blocks.WAXED_EXPOSED_CUT_COPPER)
-            placeSupportedAbove(level, setBlock, base.above(2), trophy)
             return true
         }
 
@@ -2021,7 +2015,8 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             center: BlockPos,
             palette: CultivationPalette,
             random: RandomSource,
-            pathPlan: MinimalReliquaryPathPlan = planMinimalReliquaryPaths(center, random)
+            pathPlan: MinimalReliquaryPathPlan,
+            placedCourt: CourtLayout?
         ) {
             val pathColumns = minimalReliquaryPathColumns(center, pathPlan.pathLengths).toMutableSet()
             val maxY = level.maxBuildHeight - 2
@@ -2037,7 +2032,7 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             }
 
             for (direction in Direction.Plane.HORIZONTAL) {
-                val side = pathSideDirections(direction).shuffled(random).first()
+                val side = pathPlan.displaySides.getValue(direction)
                 for (distance in listOf(10, 18, 26, 33)) {
                     val rough = center.relative(direction, distance).relative(side, 3)
                     val displayBase = terrainGroundInChunk(level, rough, chunk, maxY, 4) ?: continue
@@ -2054,18 +2049,22 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
                 val ground = terrainGroundInChunk(level, center.offset(dx, 0, dz), chunk, maxY, 1) ?: return@forEach
                 placeSupportedAbove(level, setBlock, ground.above(), palette.decoration(random))
             }
-            val courtLayout = shapeReliquaryCourt(level, setBlock, center, palette, pathColumns, allowed)
+            val courtLayout = placedCourt ?: shapeReliquaryCourt(level, setBlock, center, palette, pathColumns, allowed)
             ensureCourtTrophyDisplay(level, setBlock, center, courtLayout, palette, pathColumns, random)
             ensureReliquaryTrophyDisplay(level, setBlock, center, palette, pathColumns, random) { rough ->
                 terrainGroundInChunk(level, rough, chunk, maxY, 4)
             }
         }
 
-        private fun planMinimalReliquaryPaths(center: BlockPos, random: RandomSource): MinimalReliquaryPathPlan {
+        private fun planMinimalReliquaryPaths(random: RandomSource): MinimalReliquaryPathPlan {
             val pathLengths = Direction.Plane.HORIZONTAL.associateWith {
                 RELIQUARY_MIN_RADIUS + random.nextInt(RELIQUARY_RADIUS - RELIQUARY_MIN_RADIUS + 1)
             }
-            return MinimalReliquaryPathPlan(pathLengths)
+            val displaySides = Direction.Plane.HORIZONTAL.associateWith { direction ->
+                val sides = pathSideDirections(direction)
+                sides[random.nextInt(sides.size)]
+            }
+            return MinimalReliquaryPathPlan(pathLengths, displaySides)
         }
 
         private fun minimalReliquaryPathColumns(center: BlockPos, pathLengths: Map<Direction, Int>): Set<Long> {
@@ -2253,7 +2252,7 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             val groundedLayout = layout.copy(groundByColumn = groundByColumn)
             blendCourtEntries(level, setBlock, altarCenter, groundedLayout, allowed)
             placeCourtPerimeterPots(level, setBlock, altarCenter, groundedLayout, allowed)
-            reinforceCourtReadability(level, setBlock, altarCenter, allowed)
+            reinforceCourtReadability(level, setBlock, altarCenter, groundedLayout, allowed)
             return groundedLayout
         }
 
@@ -2261,13 +2260,14 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             level: LevelAccessor,
             setBlock: (BlockPos, BlockState, Int) -> Boolean,
             altarCenter: BlockPos,
+            layout: CourtLayout,
             allowed: (BlockPos) -> Boolean
         ) {
-            reinforceCourtCorners(setBlock, altarCenter, allowed)
-            placeFallbackCourtPot(level, setBlock, altarCenter, allowed)
+            reinforceCourtCorners(setBlock, altarCenter, layout, allowed)
+            placeFallbackCourtPot(level, setBlock, altarCenter, layout, allowed)
             var reinforcedEntries = 0
             for (direction in Direction.Plane.HORIZONTAL) {
-                if (reinforceCourtEntry(setBlock, altarCenter, direction, allowed)) {
+                if (reinforceCourtEntry(setBlock, altarCenter, direction, layout, allowed)) {
                     reinforcedEntries++
                 }
                 if (reinforcedEntries >= 2) return
@@ -2277,12 +2277,12 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
         private fun reinforceCourtCorners(
             setBlock: (BlockPos, BlockState, Int) -> Boolean,
             altarCenter: BlockPos,
+            layout: CourtLayout,
             allowed: (BlockPos) -> Boolean
         ) {
-            val floorY = altarCenter.y - 2
             for (dx in listOf(-5, 5)) {
                 for (dz in listOf(-5, 5)) {
-                    val corner = BlockPos(altarCenter.x + dx, floorY, altarCenter.z + dz)
+                    val corner = layout.groundByColumn[columnKey(altarCenter.offset(dx, 0, dz))] ?: continue
                     if (allowed(corner)) {
                         setBlock(corner, generatedState(Blocks.CUT_COPPER, corner), 3)
                     }
@@ -2294,10 +2294,10 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             level: LevelAccessor,
             setBlock: (BlockPos, BlockState, Int) -> Boolean,
             altarCenter: BlockPos,
+            layout: CourtLayout,
             allowed: (BlockPos) -> Boolean
         ) {
             val dry = isDryBiome(level, altarCenter, allowed)
-            val baseY = altarCenter.y - 2
             val candidates = listOf(
                 altarCenter.offset(5, 0, 5),
                 altarCenter.offset(-5, 0, 5),
@@ -2310,14 +2310,9 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             )
             for (candidate in candidates) {
                 if (!allowed(candidate)) continue
-                val ground = BlockPos(candidate.x, baseY, candidate.z)
-                val potPos = ground.above(3)
-                if (!allowed(ground) || !allowed(potPos)) continue
-                if (maxOf(abs(ground.x - altarCenter.x), abs(ground.z - altarCenter.z)) !in 4..6) continue
-                if (level.getBlockState(potPos).`is`(ModBlocks.OBELISK.get())) continue
-                setBlock(potPos.below(), generatedState(Blocks.CUT_COPPER, potPos.below()), 3)
-                setBlock(potPos, generatedState(pickCourtPotBlock(dry, potPos), potPos), 3)
-                return
+                val ground = layout.groundByColumn[columnKey(candidate)] ?: continue
+                val pot = pickCourtPotBlock(dry, ground.above(2))
+                if (allowed(ground.above(2)) && placeTrophyPlinth(level, setBlock, ground, pot)) return
             }
         }
 
@@ -2325,10 +2320,10 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             setBlock: (BlockPos, BlockState, Int) -> Boolean,
             altarCenter: BlockPos,
             direction: Direction,
+            layout: CourtLayout,
             allowed: (BlockPos) -> Boolean
         ): Boolean {
             var placed = false
-            val floorY = altarCenter.y - 2
             for (step in 4..6) {
                 for (side in -1..1) {
                     val rough = altarCenter.relative(direction, step)
@@ -2337,7 +2332,7 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
                     } else {
                         rough.relative(Direction.EAST, side)
                     }
-                    val interior = BlockPos(column.x, floorY, column.z)
+                    val interior = layout.groundByColumn[columnKey(column)] ?: continue
                     if (!allowed(interior)) continue
                     setBlock(interior, generatedState(Blocks.CUT_COPPER, interior), 3)
                 }
@@ -2350,10 +2345,9 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
                     } else {
                         rough.relative(Direction.EAST, side)
                     }
-                    val exterior = BlockPos(column.x, floorY, column.z)
+                    val exterior = layout.groundByColumn[columnKey(column)] ?: continue
                     if (!allowed(exterior)) continue
-                    setBlock(exterior, generatedState(Blocks.PACKED_MUD, exterior), 3)
-                    placed = true
+                    placed = setBlock(exterior, generatedState(Blocks.PACKED_MUD, exterior), 3) || placed
                 }
             }
             return placed
@@ -2694,7 +2688,7 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
                 BlockPos(center.x + 2, supportTopY, center.z + 3) to Direction.SOUTH,
                 BlockPos(center.x + 3, supportTopY, center.z + 2) to Direction.EAST
             ).forEach { (pos, facing) ->
-                placeWallMountedDetail(level, setBlock, pos, facing, altarSconceBlock(pos))
+                placeWallMountedDetail(level, setBlock, pos, facing, altarSconceBlock())
             }
         }
 
@@ -2731,14 +2725,15 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             return surfaceByOffset.isNotEmpty()
         }
 
-        private fun altarSurfaceMap(level: LevelAccessor, center: BlockPos): Map<Pair<Int, Int>, Int>? {
+        private fun altarSurfaceMap(level: LevelAccessor, center: BlockPos,
+                                    scan: (Int, Int, Int) -> Int? = { x, z, top -> findSurfaceY(level, x, z, top, 1) }): Map<Pair<Int, Int>, Int>? {
             val surfaces = linkedMapOf<Pair<Int, Int>, Int>()
             for (dx in -ALTAR_RADIUS..ALTAR_RADIUS) {
                 for (dz in -ALTAR_RADIUS..ALTAR_RADIUS) {
                     if (maxOf(abs(dx), abs(dz)) > ALTAR_RADIUS) continue
                     val x = center.x + dx
                     val z = center.z + dz
-                    val surfaceY = findSurfaceY(level, x, z, center.y + 1, 1) ?: return null
+                    val surfaceY = scan(x, z, center.y + 1) ?: return null
                     if (surfaceY > center.y || center.y - surfaceY > ALTAR_MAX_FOUNDATION_DROP) return null
                     val topY = center.y + when {
                         maxOf(abs(dx), abs(dz)) <= 1 -> ALTAR_HEIGHT
@@ -2898,9 +2893,8 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
                     ?: Blocks.LANTERN
             }
 
-        private fun altarSconceBlock(pos: BlockPos): Block =
-            optionalBlock("supplementaries", preferredAltarSconceBlockIds())
-                ?: copperLanternBlock(pos, soul = false)
+        private fun altarSconceBlock(): Block =
+            optionalBlock("supplementaries", preferredAltarSconceBlockIds()) ?: Blocks.WALL_TORCH
 
         private fun copperChainBlock(pos: BlockPos): Block =
             agedOptionalBlock("everythingcopper", "everythingcopper:exposed_copper_chain", "everythingcopper:weathered_copper_chain", pos)
@@ -3268,36 +3262,17 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
         private data class BuiltSite(
             val fontPos: BlockPos,
             val maxCharge: Double,
-            val placedInChunk: Boolean = false
+            val placedInChunk: Boolean = false,
+            val ownsFont: Boolean = true
         )
 
         private data class ThresholdPlacement(val pos: BlockPos, val state: BlockState)
 
         private data class MinimalReliquaryPathPlan(
-            val pathLengths: Map<Direction, Int>
+            val pathLengths: Map<Direction, Int>,
+            val displaySides: Map<Direction, Direction>
         )
 
-        private data class PlannedPlacement(
-            val pos: BlockPos,
-            val state: BlockState,
-            val flags: Int
-        )
-
-        private data class PlannedSite(
-            val fontPos: BlockPos,
-            val maxCharge: Double,
-            val placements: List<PlannedPlacement>,
-            val minX: Int,
-            val maxX: Int,
-            val minZ: Int,
-            val maxZ: Int
-        ) {
-            fun intersects(chunk: ChunkPos): Boolean =
-                minX <= chunk.maxBlockX &&
-                    maxX >= chunk.minBlockX &&
-                    minZ <= chunk.maxBlockZ &&
-                    maxZ >= chunk.minBlockZ
-        }
     }
 
     override fun place(context: FeaturePlaceContext<NoneFeatureConfiguration>): Boolean {
@@ -3306,6 +3281,7 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
 
         val chunk = ChunkPos(context.origin())
         var placedAny = false
+        var failedFont = false
         val chunkCellX = Math.floorDiv(chunk.minBlockX, SITE_GRID_BLOCKS)
         val chunkCellZ = Math.floorDiv(chunk.minBlockZ, SITE_GRID_BLOCKS)
         for (cellX in chunkCellX - SITE_GRID_SCAN_RADIUS..chunkCellX + SITE_GRID_SCAN_RADIUS) {
@@ -3315,13 +3291,14 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
                 val definition = pickDeterministicObelisk(RandomSource.create(siteSeed)) ?: return false
                 val center = siteAltarAnchorForCell(cellX, cellZ).atY(level.maxBuildHeight - TERRAIN_SCAN_UP - 2)
                 val site = buildSite(level, center, definition, siteSeed, chunk) ?: continue
-                placedAny = placedAny || site.placedInChunk
-                if (isInsideChunk(site.fontPos, chunk)) {
-                    placedAny = placeGeneratedFont(level, site, definition) || placedAny
+                if (site.ownsFont) {
+                    if (placeGeneratedFont(level, site, definition)) placedAny = true else failedFont = true
+                } else {
+                    placedAny = placedAny || site.placedInChunk
                 }
             }
         }
-        return placedAny
+        return placedAny && !failedFont
     }
 
     private fun generateChunkSlicedSiteForTestsInternal(
@@ -3338,11 +3315,12 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
         val minChunkZ = Math.floorDiv(siteCenter.z - extent, 16)
         val maxChunkZ = Math.floorDiv(siteCenter.z + extent, 16)
         var placedFont = false
-        for (chunkX in minChunkX..maxChunkX) {
+        val altar = resolveSlicedAltar(level, siteCenter)
+        if (altar != null) for (chunkX in minChunkX..maxChunkX) {
             for (chunkZ in minChunkZ..maxChunkZ) {
                 val chunk = ChunkPos(chunkX, chunkZ)
-                val site = buildSite(level, siteCenter, definition, seed, chunk) ?: continue
-                if (isInsideChunk(site.fontPos, chunk)) {
+                val site = buildSite(level, siteCenter, definition, seed, chunk, altar) ?: continue
+                if (site.ownsFont) {
                     placedFont = placeGeneratedFont(level, site, definition) || placedFont
                 }
             }
@@ -3356,7 +3334,8 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
         return placedFont
     }
 
-    private fun generatePlacedSitesForChunkForTests(level: ServerLevel, chunk: ChunkPos): List<BlockPos> {
+    private fun generatePlacedSitesForChunkForTests(level: ServerLevel, chunk: ChunkPos,
+                                                   anchors: Map<BlockPos, BlockPos?>): List<BlockPos> {
         val placedFonts = mutableListOf<BlockPos>()
         val chunkCellX = Math.floorDiv(chunk.minBlockX, SITE_GRID_BLOCKS)
         val chunkCellZ = Math.floorDiv(chunk.minBlockZ, SITE_GRID_BLOCKS)
@@ -3365,9 +3344,10 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
                 if (!shouldMaterializeSite(cellX, cellZ)) continue
                 val siteSeed = siteSeed(cellX, cellZ)
                 val definition = pickDeterministicObelisk(RandomSource.create(siteSeed)) ?: continue
-                val center = siteAltarAnchorForCell(cellX, cellZ).atY(level.maxBuildHeight - TERRAIN_SCAN_UP - 2)
-                val site = buildSite(level, center, definition, siteSeed, chunk) ?: continue
-                if (isInsideChunk(site.fontPos, chunk) && placeGeneratedFont(level, site, definition)) {
+                val center = siteAltarAnchorForCell(cellX, cellZ)
+                val altar = anchors[center] ?: continue
+                val site = buildSite(level, center, definition, siteSeed, chunk, altar) ?: continue
+                if (site.ownsFont && placeGeneratedFont(level, site, definition)) {
                     placedFonts += site.fontPos
                 }
             }
@@ -3375,59 +3355,15 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
         return placedFonts
     }
 
-        private fun planSite(level: LevelAccessor, center: BlockPos, definition: ObeliskDefinition, siteSeed: Long): PlannedSite? {
-            val palette = CultivationPalette.from(definition, center)
-            val fullPlan = planTiles(level, center, palette, RandomSource.create(siteSeed xor SITE_LAYOUT_SALT))
-            val centerGround = tileGround(level, center, TileCoord(0, 0)) ?: return null
-            val altarCenter = findNearestViableAltarCenter(level, centerGround, centerGround.y + ALTAR_MAX_FOUNDATION_DROP) { true } ?: return null
-            val altarSurface = altarSurfaceMap(level, altarCenter) ?: return null
-            if (!canPlaceElevatedAltarAndFont(level, altarCenter, altarSurface)) return null
-
-            val placements = mutableListOf<PlannedPlacement>()
-            val plannedSetBlock = { pos: BlockPos, state: BlockState, flags: Int ->
-                if (pos.y < level.minBuildHeight || pos.y >= level.maxBuildHeight) {
-                    false
-                } else {
-                    placements += PlannedPlacement(pos.immutable(), FontConstructionPalette.state(state), flags)
-                    true
-                }
-            }
-
-            val pathColumns = plannedPathColumns(fullPlan)
-            val detailRandom = RandomSource.create(siteSeed xor SITE_CHUNK_DETAIL_SALT)
-            fullPlan.values
-                .sortedWith(compareBy<TilePlan> { abs(it.coord.x) + abs(it.coord.z) }.thenBy { it.coord.x }.thenBy { it.coord.z })
-                .forEach { tile ->
-                    placeTile(level, plannedSetBlock, tile, fullPlan, palette, pathColumns, detailRandom)
-                }
-            placeIntersectionTrophies(level, plannedSetBlock, fullPlan, palette, detailRandom)
-            placeBoundaryAccents(level, plannedSetBlock, fullPlan, palette, detailRandom)
-            placeWetBiomeOvergrowth(level, plannedSetBlock, fullPlan.values.toList(), detailRandom)
-
-            val courtLayout = shapeReliquaryCourt(level, plannedSetBlock, altarCenter, palette, pathColumns)
-            val fontPos = placeElevatedAltar(level, plannedSetBlock, altarCenter, altarSurface, palette, courtLayout, detailRandom)
-            ensureCourtTrophyDisplay(level, plannedSetBlock, altarCenter, courtLayout, palette, pathColumns, detailRandom)
-            ensureReliquaryTrophyDisplay(level, plannedSetBlock, altarCenter, palette, pathColumns, detailRandom) { rough ->
-                terrainGroundNear(level, rough, altarCenter.y + 5, 4)
-            }
-            val tileRadius = fullPlan.keys.maxOfOrNull { maxOf(abs(it.x), abs(it.z)) } ?: MIN_TILE_RADIUS
-            val allPositions = placements.map { it.pos } + fontPos
-            return PlannedSite(
-                fontPos = fontPos,
-                maxCharge = generatedCapacityForSite(definition, tileRadius, fullPlan.size),
-                placements = placements,
-                minX = allPositions.minOf { it.x },
-                maxX = allPositions.maxOf { it.x },
-                minZ = allPositions.minOf { it.z },
-                maxZ = allPositions.maxOf { it.z }
-            )
+        private fun resolveSlicedAltar(level: WorldGenLevel, center: BlockPos): BlockPos? {
+            val surfaceY = findSurfaceY(level, center.x, center.z, level.maxBuildHeight - 2, 1) ?: return null
+            return findChunkLocalAltarCenter(level, center.atY(surfaceY), ChunkPos(center))?.immutable()
         }
 
-        private fun buildSite(level: WorldGenLevel, center: BlockPos, definition: ObeliskDefinition, siteSeed: Long, chunk: ChunkPos): BuiltSite? {
+        private fun buildSite(level: WorldGenLevel, center: BlockPos, definition: ObeliskDefinition, siteSeed: Long,
+                              chunk: ChunkPos, persistedAltar: BlockPos? = null): BuiltSite? {
             if (!siteMayIntersectChunk(center, chunk)) return null
-            val surfaceY = findSurfaceY(level, center.x, center.z, level.maxBuildHeight - 2, 1) ?: return null
-            val origin = center.atY(surfaceY)
-            val altarCenter = findNearestViableAltarCenter(level, origin, origin.y + ALTAR_MAX_FOUNDATION_DROP) { true } ?: return null
+            val altarCenter = persistedAltar ?: resolveSlicedAltar(level, center) ?: return null
 
             val palette = CultivationPalette.from(definition, center)
             var placedInChunk = false
@@ -3442,26 +3378,24 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             }
 
             val detailRandom = RandomSource.create(siteSeed xor SITE_CHUNK_DETAIL_SALT)
-            val pathPlan = planMinimalReliquaryPaths(altarCenter, RandomSource.create(siteSeed xor SITE_CHUNK_DETAIL_SALT))
+            val pathPlan = planMinimalReliquaryPaths(RandomSource.create(siteSeed xor SITE_CHUNK_DETAIL_SALT))
             val placesAltar = isInsideChunkBounds(altarCenter, chunk)
-            var fontPos = center.above(ALTAR_HEIGHT + 1)
-            val dressingCenter = if (placesAltar) {
-                if (!isChunkInterior(altarCenter, ALTAR_CENTER_CHUNK_MARGIN)) return null
+            var fontPos = altarCenter.above(ALTAR_HEIGHT + 1)
+            val placedCourt = if (placesAltar) {
                 val altarSurface = altarSurfaceMap(level, altarCenter) ?: return null
                 if (!canPlaceElevatedAltarAndFont(level, altarCenter, altarSurface)) return null
                 val allowed: (BlockPos) -> Boolean = { pos -> isInsideChunkBounds(pos, chunk) }
                 val courtLayout = shapeReliquaryCourt(level, chunkLocalSetBlock, altarCenter, palette, minimalReliquaryPathColumns(altarCenter, pathPlan.pathLengths), allowed)
                 fontPos = placeElevatedAltar(level, chunkLocalSetBlock, altarCenter, altarSurface, palette, courtLayout, detailRandom, allowed)
-                altarCenter
-            } else {
-                altarCenter
-            }
-            placeMinimalReliquaryDressing(level, chunkLocalSetBlock, chunk, dressingCenter, palette, detailRandom, pathPlan)
-            placeWetBiomeOvergrowthAround(level, chunkLocalSetBlock, chunk, dressingCenter, RELIQUARY_RADIUS, detailRandom)
+                courtLayout
+            } else null
+            placeMinimalReliquaryDressing(level, chunkLocalSetBlock, chunk, altarCenter, palette, detailRandom, pathPlan, placedCourt)
+            placeWetBiomeOvergrowthAround(level, chunkLocalSetBlock, chunk, altarCenter, RELIQUARY_RADIUS, detailRandom)
             return BuiltSite(
                 fontPos = fontPos,
                 maxCharge = generatedCapacityForSite(definition, MIN_TILE_RADIUS, 480),
-                placedInChunk = placedInChunk
+                placedInChunk = placedInChunk,
+                ownsFont = placesAltar && isInsideChunkBounds(fontPos, chunk)
             )
         }
 
@@ -3471,13 +3405,12 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
             definition: ObeliskDefinition,
             siteSeed: Long,
             box: BoundingBox,
-            chunk: ChunkPos
+            chunk: ChunkPos,
+            persistedAltar: BlockPos? = null
         ): BlockPos? {
-            val site = buildSite(level, center, definition, siteSeed, chunk) ?: return null
-            if (box.isInside(site.fontPos) && level.ensureCanWrite(site.fontPos)) {
-                placeGeneratedFont(level, site, definition)
-            }
-            return if (site.placedInChunk || box.isInside(site.fontPos)) site.fontPos else null
+            val site = buildSite(level, center, definition, siteSeed, chunk, persistedAltar) ?: return null
+            val placed = if (site.ownsFont) box.isInside(site.fontPos) && placeGeneratedFont(level, site, definition) else site.placedInChunk
+            return site.fontPos.takeIf { placed }
         }
 
     private fun altarIntersectsChunk(center: BlockPos, chunk: ChunkPos): Boolean =
@@ -3498,9 +3431,4 @@ class ObeliskFeature(codec: Codec<NoneFeatureConfiguration>) : Feature<NoneFeatu
     private fun pickDeterministicObelisk(random: RandomSource): ObeliskDefinition? =
         FontSelector.select(ObeliskDataManager.enabledDimensionDrinks(), random)
 
-    private fun isInsideChunk(pos: BlockPos, chunk: ChunkPos): Boolean =
-        pos.x >= chunk.minBlockX &&
-            pos.x <= chunk.maxBlockX &&
-            pos.z >= chunk.minBlockZ &&
-            pos.z <= chunk.maxBlockZ
 }

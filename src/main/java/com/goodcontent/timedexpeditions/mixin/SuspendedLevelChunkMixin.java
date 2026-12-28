@@ -1,5 +1,6 @@
 package com.goodcontent.timedexpeditions.mixin;
 
+import com.goodcontent.timedexpeditions.worldgen.IslandSuspension;
 import com.goodcontent.timedexpeditions.worldgen.IslandSuspension.Holder;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
@@ -21,8 +22,6 @@ public abstract class SuspendedLevelChunkMixin {
 
     @Inject(method = "setBlockState", at = @At("RETURN"))
     private void te$forget(BlockPos pos, BlockState next, boolean moving, CallbackInfoReturnable<BlockState> ci) {
-        var positions = ((Holder) this).te$suspended();
-        if (positions != null && ci.getReturnValue() != null && !ci.getReturnValue().is(next.getBlock()))
-            positions.remove(pos.asLong());
+        IslandSuspension.forgetReplacement(((Holder) this).te$suspended(), pos, ci.getReturnValue(), next);
     }
 }

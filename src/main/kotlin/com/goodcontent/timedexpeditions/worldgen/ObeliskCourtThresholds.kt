@@ -49,8 +49,11 @@ private val moddedCourtPotIds: List<String> by lazy {
     }.getOrDefault(emptyList()).ifEmpty { fallbackModdedCourtPotIds }
 }
 
-private val moddedCourtPotBlocks: List<Block> by lazy {
-    moddedCourtPotIds.mapNotNull { id ->
+internal fun <T : Any> resolveCourtPots(ids: List<String>, resolve: (String) -> T?): List<Pair<String, T>> =
+    ids.mapNotNull { id -> resolve(id)?.let { id to it } }
+
+private val moddedCourtPots: List<Pair<String, Block>> by lazy {
+    resolveCourtPots(moddedCourtPotIds) { id ->
         ResourceLocation.tryParse(id)
             ?.let(BuiltInRegistries.BLOCK::get)
             ?.takeUnless { it == Blocks.AIR }
@@ -73,18 +76,15 @@ private fun isCourtPottablePlant(block: Block, path: String): Boolean {
         path.endsWith("_shoots")
 }
 
-internal fun pickCourtPotBlockId(dry: Boolean, pos: BlockPos): String {
-    if (dry) return "minecraft:potted_dead_bush"
-    val options = moddedCourtPotIds
-    if (options.isEmpty()) return "minecraft:potted_dead_bush"
-    val index = Math.floorMod(pos.x * 37 + pos.z * 19 + pos.y * 7, options.size)
-    return options[index]
+private fun pickCourtPot(dry: Boolean, pos: BlockPos): Pair<String, Block>? {
+    if (dry) return null
+    val options = moddedCourtPots
+    if (options.isEmpty()) return null
+    return options[Math.floorMod(pos.x * 37 + pos.z * 19 + pos.y * 7, options.size)]
 }
 
-internal fun pickCourtPotBlock(dry: Boolean, pos: BlockPos): Block {
-    if (dry) return Blocks.POTTED_DEAD_BUSH
-    val options = moddedCourtPotBlocks
-    if (options.isEmpty()) return Blocks.POTTED_DEAD_BUSH
-    val index = Math.floorMod(pos.x * 37 + pos.z * 19 + pos.y * 7, options.size)
-    return options[index]
-}
+internal fun pickCourtPotBlockId(dry: Boolean, pos: BlockPos): String =
+    pickCourtPot(dry, pos)?.first ?: "minecraft:potted_dead_bush"
+
+internal fun pickCourtPotBlock(dry: Boolean, pos: BlockPos): Block =
+    pickCourtPot(dry, pos)?.second ?: Blocks.POTTED_DEAD_BUSH

@@ -74,9 +74,10 @@ minecraft {
         gameTestServer {
             workingDirectory rootProject.gameTestRunDirectory
             property 'forge.enabledGameTestNamespaces', modId
+            property 'bc.pack_test.debug', 'true'
             // ModLauncher requests mixins before the exploded mod source is exposed to its
             // context loader. Make the development config and accessor visible at bootstrap.
-            jvmArgs "-Xbootclasspath/a:${rootProject.layout.buildDirectory.get().asFile}/resources/main:${rootProject.layout.buildDirectory.get().asFile}/classes/java/main:${rootProject.layout.buildDirectory.get().asFile}/resources/nativeFixture"
+            jvmArgs rootProject.fontNativeBootstrapArgument
         }
 
         data {
@@ -110,6 +111,7 @@ tasks.named('processResources', ProcessResources).configure {
 }
 
 tasks.named('jar', Jar).configure {
+    destinationDirectory.set(layout.buildDirectory.dir('intermediates/devJar'))
     manifest {
         attributes([
             'Specification-Title'     : modId,
@@ -124,13 +126,25 @@ tasks.named('jar', Jar).configure {
     finalizedBy 'reobfJar'
 }
 
-tasks.register('stageRuntimeJar', Copy) {
+tasks.register('stageRuntimeJar') {
     group = 'build'
-    description = 'Stages the reobfuscated runtime jar into build/libs using the canonical release filename.'
+    description = 'Stages the verified reobfuscated runtime jar under its canonical release filename.'
     dependsOn tasks.named('reobfJar')
-    from layout.buildDirectory.file('reobfJar/output.jar')
-    into layout.buildDirectory.dir('libs')
-    rename { "${project.base.archivesName.get()}-${rootProject.mod_version}.jar" }
+    def required = layout.buildDirectory.file('reobfJar/output.jar')
+    def target = layout.buildDirectory.file("libs/${project.base.archivesName.get()}-${rootProject.mod_version}.jar")
+    inputs.file(required)
+    outputs.file(target)
+    doLast {
+        def output = target.get().asFile.toPath()
+        java.nio.file.Files.createDirectories(output.parent)
+        def temp = java.nio.file.Files.createTempFile(output.parent, '.font-runtime-', '.jar')
+        try {
+            java.nio.file.Files.copy(required.get().asFile.toPath(), temp, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            java.nio.file.Files.move(temp, output, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        } finally {
+            java.nio.file.Files.deleteIfExists(temp)
+        }
+    }
 }
 
 tasks.named('assemble').configure {

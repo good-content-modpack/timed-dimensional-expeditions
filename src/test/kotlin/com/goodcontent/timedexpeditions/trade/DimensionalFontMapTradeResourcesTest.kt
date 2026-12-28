@@ -3,6 +3,7 @@ package com.goodcontent.timedexpeditions.trade
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import net.minecraft.nbt.CompoundTag
@@ -82,6 +83,50 @@ class DimensionalFontMapTradeResourcesTest {
                 DimensionalFontMapTrades.soldDefinitionIds(sellerData), "end", setOf("nether", "end")
             )
         )
+    }
+
+    @Test fun explicitEmptyThemeIsNotUnrestrictedAndNarrowedCyclesRestart() {
+        val seller = CompoundTag()
+        val all = setOf("nether", "end")
+        assertEquals(all, DimensionalFontMapTrades.configuredTypes(seller, all))
+        DimensionalFontMapTrades.setSellerDefinitionIds(seller, emptySet())
+        assertEquals(emptySet(), DimensionalFontMapTrades.configuredTypes(seller.copy(), all))
+        seller.put("timed_expeditions:font_map_sold_types", ListTag().apply { add(StringTag.valueOf("nether")) })
+        DimensionalFontMapTrades.setSellerDefinitionIds(seller, setOf("nether"))
+        assertEquals(emptySet(), DimensionalFontMapTrades.soldDefinitionIds(seller.copy()))
+    }
+
+    @Test fun knownMapIdentityIgnoresUnrelatedItemsAndUnavailableDefinitions() {
+        TestMinecraftBootstrap.bootstrap()
+        fun item(type: net.minecraft.world.item.Item, definition: String) = ItemStack(type).apply {
+            orCreateTag.putString(DimensionalFontMapListing.DEFINITION_TAG, definition)
+            orCreateTag.putInt("map", 0)
+        }
+        assertNull(DimensionalFontMapTrades.authoredDefinitionId(item(Items.STICK, "nether")) { it == "nether" })
+        assertNull(DimensionalFontMapTrades.authoredDefinitionId(item(Items.FILLED_MAP, "ghost")) { it == "nether" })
+        val actual = item(Items.FILLED_MAP, "nether")
+        assertEquals("nether", DimensionalFontMapTrades.authoredDefinitionId(actual) { it == "nether" })
+        actual.orCreateTag.remove("map")
+        assertNull(DimensionalFontMapTrades.authoredDefinitionId(actual) { it == "nether" })
+    }
+
+    @Test fun repeatsIndexedDestinationOnlyWhenNoUnsoldOneExistsAndRetainsOfferUses() {
+        val defined = setOf("nether", "end")
+        val sold = DimensionalFontMapTrades.advanceSoldTypes(emptySet(), "nether", defined)
+        var indexed = listOf("nether")
+        fun find(excluded: Set<String>) = indexed.firstOrNull { it !in excluded }
+        assertEquals("nether" to emptySet(), DimensionalFontMapTrades.nextInCycle(sold, ::find))
+        indexed = listOf("nether", "end")
+        assertEquals("end" to setOf("nether"), DimensionalFontMapTrades.nextInCycle(sold, ::find))
+        TestMinecraftBootstrap.bootstrap()
+        val original = ItemStack(Items.FILLED_MAP).also { it.orCreateTag.putInt("map", 4) }
+        val next = ItemStack(Items.FILLED_MAP).also { it.orCreateTag.putInt("map", 5) }
+        val offer = DimensionalFontMapListing.createOffer(original, 0, Items.AMETHYST_SHARD)
+        offer.increaseUses()
+        DimensionalFontMapTrades.replaceOfferResult(offer, next)
+        assertEquals(1, offer.uses)
+        assertEquals(DimensionalFontMapListing.MAX_USES, offer.maxUses)
+        assertEquals(5, offer.result.tag?.getInt("map"))
     }
 
     @Test

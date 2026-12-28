@@ -5,7 +5,6 @@ import com.goodcontent.timedexpeditions.content.ObeliskBlockEntity
 import com.goodcontent.timedexpeditions.data.ObeliskDataManager
 import com.goodcontent.timedexpeditions.data.KillCurrencyDefinition
 import com.goodcontent.timedexpeditions.data.RewardEntryDefinition
-import com.goodcontent.timedexpeditions.data.RewardPoolDefinition
 import com.goodcontent.timedexpeditions.data.RewardTableDefinition
 import com.goodcontent.timedexpeditions.runtime.run.RunRecord
 import net.minecraft.core.BlockPos
@@ -41,8 +40,7 @@ object RewardSystem {
         val originPos = run.originObeliskPos ?: return false
         val level = server.getLevel(originLevelKey) ?: return false
         val obelisk = level.getBlockEntity(originPos) as? ObeliskBlockEntity ?: return false
-        val rewardTableId = ObeliskDataManager.getObelisk(run.definitionId)?.rewardTableId ?: "default"
-        val rewardTable = ObeliskDataManager.getRewardTable(rewardTableId)
+        val rewardTable = ObeliskDataManager.rewardForFont(run.definitionId)?.takeIf { it.enabled } ?: return false
         val survivorSnapshot = run.survivors.toList()
         val disqualifiedSnapshot = run.disqualifiedPlayers.toSet()
         val recipients = survivorSnapshot
@@ -54,7 +52,7 @@ object RewardSystem {
 
         var deliveredAny = false
         recipients.forEach { player ->
-            val rewards = buildRewards(run, rewardTable).toMutableList()
+            val rewards = buildRewards(run, rewardTable)
             val currencyRewards = buildKillCurrencyRewards(run, rewardTable)
             (rewards + currencyRewards).forEach { stack ->
                 deliverToPlayerOrFont(level, originPos, obelisk, player, stack)
@@ -100,51 +98,34 @@ object RewardSystem {
         }
     }
 
-    private fun buildRewards(run: RunRecord, table: RewardTableDefinition?): List<ItemStack> {
-        table ?: return emptyList()
-        if (!table.enabled) return emptyList()
-        val totalRolls = table.baseRolls +
-            (run.monstersKilled * table.rollsPerKill) +
-            (run.totalDamageDealt / table.damagePerBonusRoll).toInt()
-        if (totalRolls <= 0) return emptyList()
+    private fun buildRewards(run: RunRecord, table: RewardTableDefinition): List<ItemStack> {
+        val totalRolls = RewardBudget.rolls(table, run.monstersKilled, run.totalDamageDealt)
+        if (totalRolls == 0) return emptyList()
+        val pools = table.pools.filter { it.id != LEGACY_CURRENCY_POOL_ID && it.entries.isNotEmpty() && it.chance > 0 }
+        if (pools.isEmpty()) return emptyList()
         val rewards = mutableListOf<ItemStack>()
         repeat(totalRolls) {
-            table.pools.forEach { pool ->
-                if (pool.id == LEGACY_CURRENCY_POOL_ID) return@forEach
-                if (pool.entries.isEmpty()) return@forEach
-                if (Math.random() > pool.chance) return@forEach
-                rollPool(pool)?.let(rewards::add)
+            for (pool in pools) {
+                if (Math.random() >= pool.chance) continue
+                val entry = RewardBudget.chooseEntry(pool.entries) ?: continue
+                rewards += buildStacks(entry, RewardBudget.MAX_LOOT_STACKS - rewards.size)
+                if (rewards.size == RewardBudget.MAX_LOOT_STACKS) return rewards
             }
         }
         return rewards
     }
 
-    private fun buildKillCurrencyRewards(run: RunRecord, table: RewardTableDefinition?): List<ItemStack> {
-        if (run.monstersKilled <= 0) return emptyList()
-        val killCurrency = table?.killCurrency ?: return emptyList()
+    private fun buildKillCurrencyRewards(run: RunRecord, table: RewardTableDefinition): List<ItemStack> {
+        val killCurrency = RewardBudget.currency(table, run.monstersKilled) ?: return emptyList()
         val item = resolveCurrencyItem(killCurrency) ?: return emptyList()
-        return fixedCurrencyStacks(item, run.monstersKilled * killCurrency.perKill, killCurrency.burstSize)
+        return RewardBudget.currencyCounts(run.monstersKilled, killCurrency, item.defaultInstance.maxStackSize)
+            .map { ItemStack(item, it) }
     }
 
-    private fun rollPool(pool: RewardPoolDefinition): ItemStack? {
-        val entries = pool.entries.filter { it.weight > 0 }
-        if (entries.isEmpty()) return null
-        val totalWeight = entries.sumOf { it.weight }
-        var cursor = kotlin.random.Random.nextInt(totalWeight)
-        for (entry in entries) {
-            cursor -= entry.weight
-            if (cursor < 0) {
-                return buildStack(entry)
-            }
-        }
-        return buildStack(entries.last())
-    }
-
-    private fun buildStack(entry: RewardEntryDefinition): ItemStack? {
-        val itemId = ResourceLocation.tryParse(entry.item) ?: return null
-        val item = ForgeRegistries.ITEMS.getValue(itemId)?.takeUnless { it == Items.AIR } ?: return null
-        val count = if (entry.maxCount <= entry.minCount) entry.minCount else kotlin.random.Random.nextInt(entry.minCount, entry.maxCount + 1)
-        return ItemStack(item, count.coerceAtLeast(1))
+    private fun buildStacks(entry: RewardEntryDefinition, stackBudget: Int): List<ItemStack> {
+        val itemId = ResourceLocation.tryParse(entry.item) ?: return emptyList()
+        val item = ForgeRegistries.ITEMS.getValue(itemId)?.takeUnless { it == Items.AIR } ?: return emptyList()
+        return RewardBudget.lootCounts(entry, item.defaultInstance.maxStackSize, stackBudget).map { ItemStack(item, it) }
     }
 
     private fun resolveCurrencyItem(currency: KillCurrencyDefinition): Item? {
@@ -159,18 +140,6 @@ object RewardSystem {
             return null
         }
         return item
-    }
-
-    private fun fixedCurrencyStacks(item: Item, count: Int, burstSize: Int): List<ItemStack> {
-        val stackSize = burstSize.coerceAtMost(item.defaultInstance.maxStackSize).coerceAtLeast(1)
-        val stacks = mutableListOf<ItemStack>()
-        var remaining = count
-        while (remaining > 0) {
-            val emitted = remaining.coerceAtMost(stackSize)
-            stacks += ItemStack(item, emitted)
-            remaining -= emitted
-        }
-        return stacks
     }
 
     private fun scheduleCurrencyEjections(level: ServerLevel, pos: BlockPos, stacks: List<ItemStack>) {
@@ -209,11 +178,9 @@ object RewardSystem {
         player: net.minecraft.server.level.ServerPlayer,
         stack: ItemStack
     ) {
-        val remaining = stack.copy()
-        if (player.inventory.add(remaining) || remaining.isEmpty) {
-            return
+        RewardBudget.deliverRemainder(stack, { player.inventory.add(it) }) {
+            insertIntoBufferOrEject(level, pos, obelisk, it)
         }
-        insertIntoBufferOrEject(level, pos, obelisk, remaining)
     }
 
     private fun eject(level: ServerLevel, pos: BlockPos, stack: ItemStack) {

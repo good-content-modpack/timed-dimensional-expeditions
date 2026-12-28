@@ -33,6 +33,7 @@ ext {
 // Every invocation gets its own generated fixture; failed worlds are never reset by a later run.
 ext.gameTestRunId = UUID.randomUUID().toString()
 ext.gameTestRunDirectory = layout.buildDirectory.dir("gametest/${gameTestRunId}").get().asFile
+ext.fontNativeBootstrapArgument = "-Xbootclasspath/a:${files(['resources/main', 'classes/java/main', 'resources/nativeFixture'].collect { layout.buildDirectory.dir(it) }).asPath}"
 apply from: rootProject.file('gradle/forge-module.gradle')
 
 // CI and fresh-release builds provide verified runtime JARs explicitly. Ordinary local builds
@@ -270,7 +271,7 @@ minecraft.runs {
         parent minecraft.runs.server
         workingDirectory project.file('build/visual/server')
         property 'forge.logging.console.level', 'info'
-        jvmArgs "-Xbootclasspath/a:${layout.buildDirectory.get().asFile}/resources/main:${layout.buildDirectory.get().asFile}/classes/java/main:${layout.buildDirectory.get().asFile}/resources/nativeFixture"
+        jvmArgs fontNativeBootstrapArgument
         property 'mixin.env.remapRefMap', 'true'
         property 'mixin.env.refMapRemappingFile', "${projectDir}/build/createSrgToMcp/output.srg"
         args '--nogui'
@@ -286,7 +287,7 @@ minecraft.runs {
         parent minecraft.runs.client
         workingDirectory project.file('build/visual/client')
         property 'forge.logging.console.level', 'info'
-        jvmArgs "-Xbootclasspath/a:${layout.buildDirectory.get().asFile}/resources/main:${layout.buildDirectory.get().asFile}/classes/java/main:${layout.buildDirectory.get().asFile}/resources/nativeFixture"
+        jvmArgs fontNativeBootstrapArgument
         property 'mixin.env.remapRefMap', 'true'
         property 'mixin.env.refMapRemappingFile', "${projectDir}/build/createSrgToMcp/output.srg"
         args '--quickPlayMultiplayer', '127.0.0.1:25566', '--width', '1600', '--height', '900'
@@ -320,7 +321,11 @@ tasks.register('prepareLandmarkVisualHarness') {
 }
 
 tasks.register('prepareCelestialVisualHarness') {
-    dependsOn 'prepareRunVisualServer', 'prepareRunVisualClient', 'prepareRunVisualServerCompile', 'prepareRunVisualClientCompile'
+    dependsOn 'prepareRunVisualServer', 'prepareRunVisualClient', 'prepareRunVisualServerCompile', 'prepareRunVisualClientCompile', 'stageRuntimeJar'
+    def staged = tasks.named('stageRuntimeJar').map { it.outputs.files.singleFile }
+    def reobfuscated = layout.buildDirectory.file('reobfJar/output.jar')
+    inputs.file(staged)
+    inputs.file(reobfuscated)
     doLast {
         if (!(findProperty('dimensionDrinkIncludeCelestialRuntime') ?: 'false').toString().toBoolean()) {
             throw new GradleException('Celestial visual harness requires -PdimensionDrinkIncludeCelestialRuntime=true')
@@ -338,8 +343,9 @@ tasks.register('prepareCelestialVisualHarness') {
         }
         // Font itself runs from this source project's compiled MOD_CLASSES, not a mapped JAR.
         // Record the corresponding staged candidate explicitly without claiming it is loaded.
-        def fontArtifact = tasks.named('jar', Jar).get().archiveFile.get().asFile
-        if (!fontArtifact.isFile()) throw new GradleException('Stage the Font candidate before visual preparation')
+        def fontArtifact = staged.get()
+        if (java.nio.file.Files.mismatch(fontArtifact.toPath(), reobfuscated.get().asFile.toPath()) != -1)
+            throw new GradleException('Staged Font JAR does not match this build’s reobfuscated runtime bytes')
         launch.font_artifact = [path: fontArtifact.absolutePath, runtime_kind: 'source-classes',
             sha256: java.security.MessageDigest.getInstance('SHA-256').digest(fontArtifact.bytes).encodeHex().toString()]
         def output = layout.buildDirectory.file('visual/launch.json').get().asFile
@@ -363,12 +369,15 @@ tasks.matching { it.name == 'runGameTestServer' }.configureEach {
         exec { commandLine 'python3', '-B', 'scripts/check_native_diagnostics.py', gameTestRunDirectory.absolutePath }
     }
 }
-tasks.named('stageRuntimeJar').configure {
+def verifyRuntimeHarnessExclusion = tasks.register('verifyRuntimeHarnessExclusion') {
+    dependsOn tasks.named('reobfJar')
+    def runtime = layout.buildDirectory.file('reobfJar/output.jar')
+    inputs.file(runtime)
     doLast {
-        def staged = layout.buildDirectory.file("libs/${project.base.archivesName.get()}-${rootProject.mod_version}.jar").get().asFile
-        new java.util.zip.ZipFile(staged).withCloseable { jar ->
+        new java.util.zip.ZipFile(runtime.get().asFile).withCloseable { jar ->
             if (jar.entries().toList().any { it.name.contains('/nativefixture/') || it.name.contains('/visualharness/') || it.name == 'native-diagnostic-inputs.json' })
                 throw new GradleException('Non-shipping native/visual fixture leaked into runtime JAR')
         }
     }
 }
+tasks.named('stageRuntimeJar').configure { dependsOn verifyRuntimeHarnessExclusion }

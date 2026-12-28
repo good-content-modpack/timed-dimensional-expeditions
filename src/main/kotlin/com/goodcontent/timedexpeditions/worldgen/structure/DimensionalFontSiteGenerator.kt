@@ -1,8 +1,6 @@
 package com.goodcontent.timedexpeditions.worldgen.structure
 
-import com.goodcontent.timedexpeditions.content.ObeliskBlockEntity
-import com.goodcontent.timedexpeditions.data.ObeliskDefinition
-import com.goodcontent.timedexpeditions.registry.ModBlocks
+import com.goodcontent.timedexpeditions.worldgen.GeneratedFontPlacement
 import com.goodcontent.timedexpeditions.worldgen.preferredAltarSconceBlockIds
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
@@ -29,11 +27,12 @@ import kotlin.math.max
  * callback chunk bookkeeping cannot change the result.
  */
 object DimensionalFontSiteGenerator {
-    const val LAYOUT_VERSION = 5
+    const val LAYOUT_VERSION = 6
     const val SITE_RADIUS = 32
     const val COURT_RADIUS = 5
     const val ALTAR_RADIUS = 3
     private const val FONT_CLEARANCE = 3
+    internal const val ALTAR_HEIGHT = 3 + FONT_CLEARANCE
     private const val UPDATE_FLAGS = Block.UPDATE_CLIENTS
 
     fun anchorForStartChunk(chunk: ChunkPos, random: net.minecraft.util.RandomSource): BlockPos {
@@ -43,22 +42,31 @@ object DimensionalFontSiteGenerator {
         return BlockPos(chunk.minBlockX + localX, 0, chunk.minBlockZ + localZ)
     }
 
-    fun place(
+    internal fun place(
         level: WorldGenLevel,
         box: BoundingBox,
         center: BlockPos,
         siteSeed: Long,
-        definition: ObeliskDefinition,
+        definitionId: String,
+        palette: FontSitePalette,
         maxCharge: Double,
         layoutVersion: Int
-    ) {
-        // Already-started v4 sites must finish their remaining slices with their original layout.
-        val landmark = if (layoutVersion == 5) FontLandmark.forId(definition.id) else null
-        placeLocalDressing(level, box, center, siteSeed, definition)
-        if (box.isInside(center.offset(0, 3, 0))) {
-            placeCenter(level, box, center, siteSeed, definition, maxCharge, landmark == null)
+    ): Boolean {
+        // Already-started sites retain their saved landmark layout across unfinished slices.
+        val landmark = when (layoutVersion) {
+            5 -> FontLandmark.forId(definitionId)
+            6 -> FontLandmark.available(definitionId) { id -> BuiltInRegistries.BLOCK.get(ResourceLocation(id)) != Blocks.AIR }
+            else -> null
         }
-        landmark?.place(level, box, center, siteSeed)
+        val fontPos = center.above(3)
+        if (box.isInside(fontPos)) {
+            if (!box.isInside(center.above(ALTAR_HEIGHT)) ||
+                !GeneratedFontPlacement.place(level, fontPos, definitionId, maxCharge, UPDATE_FLAGS)) return false
+            placeCenter(level, box, center, siteSeed, palette, landmark == null)
+        }
+        placeLocalDressing(level, box, center, siteSeed, definitionId, palette)
+        landmark?.place(level, box, center, siteSeed, fitBasins = layoutVersion >= 6)
+        return true
     }
 
     internal fun centerFitsStartChunk(center: BlockPos): Boolean {
@@ -94,8 +102,7 @@ object DimensionalFontSiteGenerator {
         box: BoundingBox,
         center: BlockPos,
         siteSeed: Long,
-        definition: ObeliskDefinition,
-        maxCharge: Double,
+        palette: FontSitePalette,
         useFrame: Boolean
     ) {
         require(centerFitsStartChunk(center)) { "Dimensional font center must fit inside its start chunk" }
@@ -133,15 +140,11 @@ object DimensionalFontSiteGenerator {
         setBoxed(level, box, pedestal, Blocks.OXIDIZED_COPPER.defaultBlockState())
         placeAltarApproachStairs(level, box, center)
         val fontPos = center.above(3)
-        setBoxed(level, box, fontPos, ModBlocks.OBELISK.get().defaultBlockState()
-            .setValue(com.goodcontent.timedexpeditions.content.ObeliskBlock.BOUND, true))
         for (dy in 1..FONT_CLEARANCE) {
             setBoxed(level, box, fontPos.above(dy), Blocks.AIR.defaultBlockState())
         }
 
-        placeCenterDetails(level, box, center, siteSeed, definition, useFrame)
-        (level.getBlockEntity(fontPos) as? ObeliskBlockEntity)
-            ?.initializeGeneratedFont(definition.id, maxCharge)
+        placeCenterDetails(level, box, center, siteSeed, palette, useFrame)
     }
 
     private fun placeAltarApproachStairs(level: WorldGenLevel, box: BoundingBox, center: BlockPos) {
@@ -157,7 +160,7 @@ object DimensionalFontSiteGenerator {
         box: BoundingBox,
         center: BlockPos,
         siteSeed: Long,
-        definition: ObeliskDefinition,
+        palette: FontSitePalette,
         useFrame: Boolean
     ) {
         val supportY = center.y + 4
@@ -179,20 +182,37 @@ object DimensionalFontSiteGenerator {
             placeAltarCopperRoof(level, box, center, supportY + 1)
         }
 
-        val potBase = center.offset(0, 1, 4)
-        setBoxed(level, box, potBase, copperState(Blocks.CUT_COPPER, potBase, center))
-        setBoxed(level, box, potBase.above(), Blocks.POTTED_FLOWERING_AZALEA.defaultBlockState())
+        val x = center.x
+        val z = center.z + 4
+        detailBase(level, box, x, z)?.let { base ->
+            placeDetail(level, box, base, copperState(Blocks.CUT_COPPER, base, center), Blocks.POTTED_FLOWERING_AZALEA.defaultBlockState())
+        }
 
-        val trophies = paletteBlocks(definition, PaletteKind.TROPHY, listOf(Blocks.LANTERN, Blocks.WHITE_CANDLE))
+        val trophies = paletteBlocks(palette.trophies, listOf(Blocks.LANTERN, Blocks.WHITE_CANDLE))
         val offsets = listOf(-4 to -4, 4 to -4, -4 to 4, 4 to 4)
         offsets.forEachIndexed { index, (dx, dz) ->
-            val base = BlockPos(center.x + dx, center.y + 1, center.z + dz)
-            setBoxed(level, box, base, Blocks.OXIDIZED_COPPER.defaultBlockState())
-            val trophyPos = base.above()
-            val trophy = trophies[Math.floorMod(coordinateHash(siteSeed, trophyPos.x, trophyPos.z).toInt() + index, trophies.size)]
-            val state = preparedState(trophy)
-            if (state.canSurvive(level, trophyPos)) setBoxed(level, box, trophyPos, state)
+            val base = detailBase(level, box, center.x + dx, center.z + dz) ?: return@forEachIndexed
+            val trophy = trophies[Math.floorMod(coordinateHash(siteSeed, base.x, base.z).toInt() + index, trophies.size)]
+            placeDetail(level, box, base, Blocks.OXIDIZED_COPPER.defaultBlockState(), preparedState(trophy))
         }
+    }
+
+    private fun detailBase(level: WorldGenLevel, box: BoundingBox, x: Int, z: Int): BlockPos? {
+        val groundY = localGroundY(level, box, x, z) ?: return null
+        val ground = BlockPos(x, groundY, z)
+        val base = ground.above()
+        if (!box.isInside(base.above()) || !box.isInside(base) || !box.isInside(ground)) return null
+        val support = level.getBlockState(ground)
+        if (!support.fluidState.isEmpty || !support.isFaceSturdy(level, ground, Direction.UP)) return null
+        return base.takeIf { level.getBlockState(base).isAir && level.getBlockState(base.above()).isAir }
+    }
+
+    private fun placeDetail(level: WorldGenLevel, box: BoundingBox, base: BlockPos, plinth: BlockState, detail: BlockState) {
+        val previous = level.getBlockState(base)
+        if (!level.setBlock(base, plinth, UPDATE_FLAGS)) return
+        val top = base.above()
+        if (detail.canSurvive(level, top) && box.isInside(top) && level.setBlock(top, detail, UPDATE_FLAGS)) return
+        level.setBlock(base, previous, UPDATE_FLAGS)
     }
 
     private fun placeAltarCopperRoof(
@@ -209,15 +229,15 @@ object DimensionalFontSiteGenerator {
                     abs(dx) == 2 && abs(dz) == 2 -> roofSlabBlock(pos)
                     else -> roofStairBlock(pos)
                 }
-                val facing = when {
-                    dx < 0 -> Direction.WEST
-                    dx > 0 -> Direction.EAST
-                    dz < 0 -> Direction.NORTH
-                    else -> Direction.SOUTH
-                }
-                setBoxed(level, box, pos, roofState(block, pos, facing))
+                setBoxed(level, box, pos, roofState(block, pos, altarRoofFacing(dx, dz)))
             }
         }
+    }
+
+    internal fun altarRoofFacing(dx: Int, dz: Int): Direction = when {
+        abs(dx) == 2 -> if (dx < 0) Direction.WEST else Direction.EAST
+        dz < 0 -> Direction.NORTH
+        else -> Direction.SOUTH
     }
 
     private fun placeAltarSideSconces(
@@ -241,8 +261,10 @@ object DimensionalFontSiteGenerator {
                 .mapNotNull(ResourceLocation::tryParse)
                 .mapNotNull { BuiltInRegistries.BLOCK.getOptional(it).orElse(null) }
                 .firstOrNull { it != Blocks.AIR }
-                ?: Blocks.LANTERN
-            setBoxed(level, box, pos, sconceState(key, pos, facing))
+                ?: Blocks.WALL_TORCH
+            if (!box.isInside(pos) || !box.isInside(pos.relative(facing.opposite))) return@forEach
+            val state = sconceState(key, pos, facing)
+            if (state.canSurvive(level, pos)) setBoxed(level, box, pos, state)
         }
     }
 
@@ -295,10 +317,11 @@ object DimensionalFontSiteGenerator {
         box: BoundingBox,
         center: BlockPos,
         siteSeed: Long,
-        definition: ObeliskDefinition
+        definitionId: String,
+        palette: FontSitePalette
     ) {
-        val structures = paletteBlocks(definition, PaletteKind.STRUCTURE, listOf(Blocks.OXIDIZED_CUT_COPPER))
-        val decorations = paletteBlocks(definition, PaletteKind.DECORATION, listOf(Blocks.WHITE_CANDLE))
+        val structures = paletteBlocks(palette.structures, listOf(Blocks.OXIDIZED_CUT_COPPER))
+        val decorations = paletteBlocks(palette.decorations, listOf(Blocks.WHITE_CANDLE))
         val minX = maxOf(box.minX(), center.x - SITE_RADIUS)
         val maxX = minOf(box.maxX(), center.x + SITE_RADIUS)
         val minZ = maxOf(box.minZ(), center.z - SITE_RADIUS)
@@ -314,11 +337,12 @@ object DimensionalFontSiteGenerator {
                 val ground = BlockPos(x, groundY, z)
                 val groundState = level.getBlockState(ground)
                 val above = ground.above()
+                if (!box.isInside(above) || level.isOutsideBuildHeight(above)) continue
                 if (!groundState.fluidState.isEmpty || level.getBlockEntity(ground) != null) continue
                 if (!groundState.isFaceSturdy(level, ground, Direction.UP)) continue
 
                 val hash = coordinateHash(siteSeed, x, z)
-                val hive = if (definition.id == "bumblezone") hiveColumn(dx, dz) else 0
+                val hive = if (definitionId == "bumblezone") hiveColumn(dx, dz) else 0
                 if (hive != 0 && isNaturalPathGround(groundState)) {
                     val wax = optionalBlock("the_bumblezone", "the_bumblezone:ancient_wax_bricks")
                         ?: Blocks.HONEYCOMB_BLOCK
@@ -344,7 +368,7 @@ object DimensionalFontSiteGenerator {
                             else Blocks.OXIDIZED_CUT_COPPER
                         setBoxed(level, box, ground, block.defaultBlockState())
                         if (isCandleColumn(dx, dz) && level.getBlockState(above).isAir) {
-                            setBoxed(level, box, above, candleFor(definition).defaultBlockState()
+                            setBoxed(level, box, above, candleFor(definitionId).defaultBlockState()
                                 .setValue(BlockStateProperties.LIT, true))
                         }
                     }
@@ -357,14 +381,19 @@ object DimensionalFontSiteGenerator {
                 } else if ((isCandleColumn(dx, dz) || Math.floorMod(hash, 31L) == 0L) &&
                     level.getBlockState(above).isAir
                 ) {
-                    val block = if (isCandleColumn(dx, dz)) candleFor(definition) else
+                    val block = if (isCandleColumn(dx, dz)) candleFor(definitionId) else
                         decorations[Math.floorMod((hash ushr 16).toInt(), decorations.size)]
                     val state = preparedState(block)
-                    if (state.canSurvive(level, above)) setBoxed(level, box, above, state)
+                    if ((block is net.minecraft.world.level.block.CandleBlock || sliceContainsNeighbors(box, above)) &&
+                        state.canSurvive(level, above)) setBoxed(level, box, above, state)
                 }
             }
         }
     }
+
+    internal fun sliceContainsNeighbors(box: BoundingBox, pos: BlockPos): Boolean =
+        box.isInside(pos) && box.isInside(pos.above()) && box.isInside(pos.below()) &&
+            Direction.Plane.HORIZONTAL.all { box.isInside(pos.relative(it)) }
 
     private fun hiveColumn(dx: Int, dz: Int): Int {
         val centers = listOf(15 to -8, -16 to 7, 7 to 17)
@@ -382,7 +411,7 @@ object DimensionalFontSiteGenerator {
         (abs(dx) == 10 && dz == 0) || (abs(dz) == 10 && dx == 0) ||
             (abs(dx) == 9 && abs(dz) == 4) || (abs(dz) == 9 && abs(dx) == 4)
 
-    private fun candleFor(definition: ObeliskDefinition): Block = when (definition.id) {
+    private fun candleFor(definitionId: String): Block = when (definitionId) {
         "bumblezone" -> Blocks.YELLOW_CANDLE
         "nether" -> Blocks.RED_CANDLE
         "aether" -> Blocks.LIGHT_BLUE_CANDLE
@@ -464,17 +493,8 @@ object DimensionalFontSiteGenerator {
         return state
     }
 
-    private enum class PaletteKind { PATH, STRUCTURE, DECORATION, TROPHY }
-
-    private fun paletteBlocks(definition: ObeliskDefinition, kind: PaletteKind, fallback: List<Block>): List<Block> {
-        val configured = definition.cultivationPalette ?: definition.graveyardPalette
-        val ids = when (kind) {
-            PaletteKind.PATH -> configured?.pathBlocks ?: definition.pathBlocks
-            PaletteKind.STRUCTURE -> configured?.structureBlocks ?: definition.structureBlocks
-            PaletteKind.DECORATION -> configured?.decorations ?: definition.decorations
-            PaletteKind.TROPHY -> configured?.trophyBlocks ?: definition.trophyBlocks
-        }
-        val resolved = ids.orEmpty().mapNotNull { id ->
+    private fun paletteBlocks(ids: List<String>, fallback: List<Block>): List<Block> {
+        val resolved = ids.mapNotNull { id ->
             val key = ResourceLocation.tryParse(id) ?: return@mapNotNull null
             BuiltInRegistries.BLOCK.getOptional(key).orElse(null)?.takeUnless { it == Blocks.AIR }
         }

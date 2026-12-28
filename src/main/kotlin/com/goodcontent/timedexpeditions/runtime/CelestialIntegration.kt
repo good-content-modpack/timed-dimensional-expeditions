@@ -46,12 +46,9 @@ object CelestialIntegration {
             com.bettercontent.celestial.api.CelestialEventsApi.registerFontLocator(
                 object : com.bettercontent.celestial.api.FontLocator {
                     override fun nearest(level: ServerLevel, origin: BlockPos, radius: Int): Optional<com.bettercontent.celestial.api.FontTarget> {
-                        if (radius < 0) return Optional.empty()
-                        val target = FontLocationSavedData.get(level.server).snapshot().asSequence()
-                            .filter { it.level == level.dimension() && it.pos.distSqr(origin) <= radius.toDouble() * radius }
-                            .filter { valid(level, it.pos, it.definitionId) }
-                            .minWithOrNull(compareBy<com.goodcontent.timedexpeditions.trade.FontLocation> { it.pos.distSqr(origin) }
-                                .thenBy { it.definitionId }.thenBy { it.pos.asLong() }) ?: return Optional.empty()
+                        val target = FontLocationSavedData.get(level.server).nearestInRadius(level.dimension(), origin, radius) {
+                            valid(level, it.pos, it.definitionId)
+                        } ?: return Optional.empty()
                         return Optional.of(com.bettercontent.celestial.api.FontTarget(target.pos, target.definitionId))
                     }
 

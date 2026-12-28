@@ -1,7 +1,10 @@
 package com.goodcontent.timedexpeditions.data
 
+internal const val MAX_REWARD_COUNT = 64
+internal const val MAX_CURRENCY_PER_KILL = 64
+
 data class RewardTableDefinition(
-    val id: String,
+    val id: String = "",
     val enabled: Boolean = true,
     val baseRolls: Int = 0,
     val rollsPerKill: Int = 1,
@@ -11,19 +14,19 @@ data class RewardTableDefinition(
 )
 
 data class KillCurrencyDefinition(
-    val item: String,
+    val item: String = "",
     val perKill: Int = 1,
     val burstSize: Int = 4
 )
 
 data class RewardPoolDefinition(
-    val id: String,
+    val id: String = "",
     val chance: Double = 1.0,
     val entries: List<RewardEntryDefinition> = emptyList()
 )
 
 data class RewardEntryDefinition(
-    val item: String,
+    val item: String = "",
     val minCount: Int = 1,
     val maxCount: Int = 1,
     val weight: Int = 1

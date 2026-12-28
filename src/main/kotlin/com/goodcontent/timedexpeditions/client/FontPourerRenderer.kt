@@ -46,6 +46,11 @@ class FontPourerRenderer(@Suppress("UNUSED_PARAMETER") context: BlockEntityRende
             vertex(x1, -1.88f, z1, 16f, 16f)
             vertex(x1, 0.25f, z1, 16f, 0f)
             vertex(x0, 0.25f, z0, 0f, 0f)
+            // The block-atlas translucent layer culls back faces.
+            vertex(x0, 0.25f, z0, 0f, 0f)
+            vertex(x1, 0.25f, z1, 16f, 0f)
+            vertex(x1, -1.88f, z1, 16f, 16f)
+            vertex(x0, -1.88f, z0, 0f, 16f)
         }
         plane(true)
         plane(false)

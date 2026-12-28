@@ -10,6 +10,7 @@ import net.minecraft.world.level.block.LiquidBlock
 import net.minecraft.world.level.block.state.BlockBehaviour
 import net.minecraft.world.level.material.Fluid
 import net.minecraft.world.level.material.FlowingFluid
+import net.minecraft.world.level.material.PushReaction
 import net.minecraftforge.client.extensions.common.IClientFluidTypeExtensions
 import net.minecraftforge.common.SoundActions
 import net.minecraftforge.eventbus.api.IEventBus
@@ -67,7 +68,8 @@ object ModLibationFluids {
         source = fluids.register(name) { ForgeFlowingFluid.Source(properties) }
         flowing = fluids.register("flowing_$name") { ForgeFlowingFluid.Flowing(properties) }
         block = ModBlocks.REGISTRY.register(name) {
-            LiquidBlock({ source.get() }, BlockBehaviour.Properties.of().noCollission().strength(100.0f).noLootTable())
+            LiquidBlock({ source.get() }, BlockBehaviour.Properties.of().replaceable().liquid().noCollission()
+                .pushReaction(PushReaction.DESTROY).strength(100.0f).noLootTable())
         }
         bucket = ModItems.REGISTRY.register("${name}_bucket") {
             BucketItem({ source.get() }, Item.Properties().craftRemainder(Items.BUCKET).stacksTo(1))

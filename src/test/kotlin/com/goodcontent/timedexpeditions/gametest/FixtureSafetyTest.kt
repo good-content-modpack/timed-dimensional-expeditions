@@ -5,9 +5,17 @@ import com.goodcontent.timedexpeditions.runtime.player.CompanionLanding.Cell
 import net.minecraft.core.BlockPos
 import net.minecraft.world.phys.AABB
 import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.test.*
 
 class FixtureSafetyTest {
+    @Test fun `filename-only evidence destination resolves to an existing parent path`() {
+        val report = ExecutionReporter.reportPath(Path.of("execution.json"))
+        assertTrue(report.isAbsolute)
+        assertEquals(Path.of("").toAbsolutePath().normalize(), report.parent)
+        assertEquals("execution.json", report.fileName.toString())
+    }
+
     @Test fun restoreOnlyOwnedWritesEvenAfterFailure() {
         val root = Files.createTempDirectory("font-config-test")
         val scope = FixtureConfigWrites(root)
@@ -27,6 +35,19 @@ class FixtureSafetyTest {
             assertEquals("keep", Files.readString(other))
             assertFalse(Files.exists(fresh))
         } finally { root.toFile().deleteRecursively() }
+    }
+
+    @Test fun fixtureTeardownRunsEveryReleaseInReverseOrderEvenWhenOneThrows() {
+        val teardown = FixtureTeardown()
+        val releases = mutableListOf<String>()
+        teardown.add { releases += "connection" }
+        teardown.add { error("configuration restoration") }
+        teardown.add { releases += "run" }
+        val failure = assertFailsWith<IllegalStateException> { teardown.close() }
+        assertEquals("configuration restoration", failure.suppressed.single().message)
+        assertEquals(listOf("run", "connection"), releases)
+        teardown.close()
+        assertEquals(listOf("run", "connection"), releases)
     }
 
     @Test fun landingRequiresEntireSupportedFootprintOrSourceWater() {

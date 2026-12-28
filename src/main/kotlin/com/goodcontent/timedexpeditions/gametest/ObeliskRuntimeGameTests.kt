@@ -8,6 +8,7 @@ import net.minecraftforge.gametest.PrefixGameTestTemplate
 class ObeliskRuntimeGameTests {
     @GameTest(templateNamespace = "timed_expeditions", template = "bootstrap/empty", batch = "obelisk_runtime_runtime_service_lists_and_finds_loaded_timed_expeditions", timeoutTicks = 220)
     fun runtime_service_lists_and_finds_loaded_timed_expeditions(helper: GameTestHelper) {
+        ObeliskFixtureConfigScope.begin(helper, "obelisk_runtime_runtime_service_lists_and_finds_loaded_timed_expeditions")
         ObeliskGameTestSupport.runtimeServiceListsAndFindsLoadedDimensionDrink(helper)
     }
 

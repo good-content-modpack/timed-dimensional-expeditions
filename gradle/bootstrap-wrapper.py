@@ -32,16 +32,33 @@ def fail(message):
     raise RuntimeError(message)
 
 
-def main():
-    root = Path(__file__).resolve().parent.parent
-    props = (root / 'gradle/wrapper/gradle-wrapper.properties').read_text()
-    match = re.search(r'^distributionUrl=https\\?://services\.gradle\.org/distributions/gradle-(8\.8|8\.5)-bin\.zip$', props, re.M)
+def pinned_distribution(props):
+    # Accept only the checked-in key=value syntax. Java Properties also decodes
+    # escapes and continuations and silently overwrites duplicate keys.
+    values = {}
+    for line in props.split('\n'):
+        if not line or line.startswith(('#', '!')):
+            continue
+        key, sep, value = line.partition('=')
+        if not sep or not re.fullmatch(r'[A-Za-z][A-Za-z0-9]*', key) or key in values:
+            fail('Duplicate or unsupported Gradle wrapper property syntax')
+        if key != 'distributionUrl' and not re.fullmatch(r'[A-Za-z0-9_.\-/]+', value):
+            fail('Unsupported Gradle wrapper property value')
+        values[key] = value
+    match = re.fullmatch(r'https\\?://services\.gradle\.org/distributions/gradle-(8\.8|8\.5)-bin\.zip',
+                         values.get('distributionUrl', ''))
     if not match:
         fail('Unsupported or changed Gradle distributionUrl; inspect the pinned wrapper version')
     version = match.group(1)
-    expected_dist = re.search(r'^distributionSha256Sum=([0-9a-f]{64})$', props, re.M)
-    if not expected_dist or expected_dist.group(1) != DISTRIBUTIONS[version]:
+    if values.get('distributionSha256Sum') != DISTRIBUTIONS[version]:
         fail('Changed/missing Gradle distribution SHA-256; fail closed')
+    return version
+
+
+def main():
+    root = Path(__file__).resolve().parent.parent
+    props = (root / 'gradle/wrapper/gradle-wrapper.properties').read_text(encoding='ascii')
+    version = pinned_distribution(props)
     expected = WRAPPERS[version]
     output = root / 'gradle/wrapper/gradle-wrapper.jar'
     if output.exists() or output.is_symlink():

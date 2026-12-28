@@ -27,7 +27,7 @@ public final class ExecutionReporter implements TestReporter {
     private final TestReporter logging = new LogTestReporter();
 
     private ExecutionReporter(Path output) {
-        this.output = output;
+        this.output = reportPath(output);
         report.put("profile", System.getProperty("timed_expeditions.gametest.selection", "all"));
         report.put("runId", System.getProperty("bc.gametest.timed_expeditions.runId"));
         report.put("registered", GameTestRegistry.getAllTestFunctions().stream()
@@ -56,11 +56,17 @@ public final class ExecutionReporter implements TestReporter {
 
     private void record(GameTestInfo test, String status) {
         if (!test.getStructureName().startsWith("timed_expeditions:")) return;
-        ObeliskFixtureConfigScope.finish(test.getTestFunction().getBatchName());
         var result = new LinkedHashMap<String, Object>();
         result.put("id", test.getTestName());
         result.put("status", status);
         if (test.getError() != null) result.put("error", test.getError().toString());
+        try {
+            ObeliskFixtureConfigScope.finish(test.getTestFunction().getBatchName());
+        } catch (Throwable failure) {
+            com.mojang.logging.LogUtils.getLogger().error("Font test cleanup failed for {}", test.getTestName(), failure);
+            result.put("status", "failed");
+            result.put("cleanupError", failure.toString());
+        }
         results.add(result);
         write();
     }
@@ -69,6 +75,10 @@ public final class ExecutionReporter implements TestReporter {
         logging.finish();
         report.put("finished", true);
         write();
+    }
+
+    static Path reportPath(Path destination) {
+        return destination.toAbsolutePath().normalize();
     }
 
     private void write() {

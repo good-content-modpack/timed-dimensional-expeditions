@@ -37,6 +37,15 @@ public final class PlaytestLogContractTest {
         log.event("other", "later", "server", "accepted", "committed", () -> "");
         check(sink.messages.get(sink.messages.size() - 1).contains("event=later"), "time failed to refill");
     }
+    @Test public void actualControlsAndLiteralEscapeSequencesHaveDistinctRecords() {
+        var sink = new Capture();
+        var log = new PlaytestLog("test_mod", sink, () -> 0L, new Properties());
+        log.event("action", "escaped", "server", "accepted", "test", () -> PlaytestLog.fields(
+                "newline", "\n", "literal", "\\n", "control", String.valueOf((char) 0), "quote", "\""));
+        String line = sink.messages.get(0);
+        check(line.endsWith(" newline=\"\\n\" literal=\"\\\\n\" control=\"\\u0000\" quote=\"\\\"\""),
+                "escaped field did not preserve its input boundary: " + line);
+    }
     @Test public void boundedCardinalityEscapingAndLength() {
         Capture sink = new Capture(); AtomicLong now = new AtomicLong();
         PlaytestLog log = new PlaytestLog("test_mod", sink, now::get, new Properties());
@@ -53,6 +62,13 @@ public final class PlaytestLogContractTest {
         String bounded = sink.messages.get(sink.messages.size() - 1);
         check(bounded.substring(bounded.indexOf("BC_PLAYTEST")).length() <= 2048, "record too long");
         check(bounded.contains("truncated=true"), "truncation not reported");
+        log.event("action", "quoted", "server", "accepted", "test", () -> PlaytestLog.fields("keep", 7, "long", "a \\😀\"".repeat(800)));
+        check(sink.messages.get(sink.messages.size() - 1).endsWith(" keep=7 truncated=true"), "partial quoted field retained");
+        log.event("a.b", "c", "server", "observed", "d", () -> "");
+        log.event("a", "b.c", "server", "observed", "d", () -> "");
+        log.reset("server");
+        String summary = sink.messages.get(sink.messages.size() - 1);
+        check(summary.contains(".category=a.b") && summary.contains(".event=b.c"), "ambiguous tuple merged");
     }
     @Test public void traceRequiresValidMatchingFocusAndExpiresWithoutRearming() {
         Capture sink = new Capture(); sink.trace = true;
@@ -110,6 +126,7 @@ public final class PlaytestLogContractTest {
         tests.disabledIsLazyAndStatusIsExplicit(); tests.globalBudgetSummariesAndTeardownDoNotRearmAllowance();
         tests.boundedCardinalityEscapingAndLength(); tests.traceRequiresValidMatchingFocusAndExpiresWithoutRearming();
         tests.concurrentProducersShareOneBudget(); tests.sourceIdentityIsBoundedAndRejectsOtherModsOrMalformedMetadata();
-        System.out.println("PlaytestLog contract: 6 cases passed");
+        tests.actualControlsAndLiteralEscapeSequencesHaveDistinctRecords();
+        System.out.println("PlaytestLog contract: 7 cases passed");
     }
 }

@@ -36,8 +36,14 @@ data class RunRecord(
     var rewardsGranted: Boolean = false,
     var state: RunState = RunState.ALLOCATED,
     var reportReturnOnClose: Boolean = false,
-    val returnOnlyPlayers: MutableSet<UUID> = linkedSetOf()
+    val returnOnlyPlayers: MutableSet<UUID> = linkedSetOf(),
+    var eventContextCaptured: Boolean = false,
+    var eventAggregate: ResourceLocation? = null,
+    val consoleSmoke: Boolean = false
 ) {
+    internal fun mayCleanConsoleSmoke(): Boolean = consoleSmoke && originLevelKey == null && originObeliskPos == null &&
+        activePlayers.isEmpty() && pendingPlayers.isEmpty() && participants.isEmpty()
+
     fun toHandle(): RunHandle = RunHandle(
         runId = id,
         instanceId = instanceId,
@@ -78,6 +84,10 @@ data class RunRecord(
 
     internal fun restoredDormantCopy(): RunRecord = deepCopy().apply { suspendPlayers() }
 
+    internal fun ownsOrigin(fontId: UUID, levelKey: ResourceKey<Level>, pos: BlockPos): Boolean =
+        obeliskId == fontId && originLevelKey == levelKey && originObeliskPos == pos &&
+            state != RunState.FINISHED && state != RunState.FAILED
+
     fun toTag(): CompoundTag = CompoundTag().apply {
         putString("id", this@RunRecord.id.toString())
         putString("instance_id", instanceId.toString())
@@ -92,6 +102,11 @@ data class RunRecord(
         putLong("ticks_elapsed", ticksElapsed)
         putBoolean("rewards_granted", rewardsGranted)
         if (state == RunState.FINISHING) putBoolean("report_return_on_close", reportReturnOnClose)
+        if (consoleSmoke) putBoolean("console_smoke", true)
+        if (eventContextCaptured) {
+            putBoolean("event_context_captured", true)
+            eventAggregate?.let { putString("event_aggregate", it.toString()) }
+        }
         originLevelKey?.location()?.toString()?.let { putString("origin_level_key", it) }
         originObeliskPos?.let { put("origin_obelisk_pos", encodeBlockPos(it)) }
         backendLevelKey?.location()?.toString()?.let { putString("backend_level_key", it) }
@@ -157,7 +172,10 @@ data class RunRecord(
                 rewardsGranted = tag.contains("rewards_granted") && tag.getBoolean("rewards_granted"),
                 state = state,
                 reportReturnOnClose = state == RunState.FINISHING && tag.getBoolean("report_return_on_close"),
-                returnOnlyPlayers = returnOnlyPlayers
+                returnOnlyPlayers = returnOnlyPlayers,
+                eventContextCaptured = tag.contains("event_context_captured"),
+                eventAggregate = ResourceLocation.tryParse(tag.getString("event_aggregate"))?.takeIf { it.path.isNotBlank() },
+                consoleSmoke = tag.contains("console_smoke", Tag.TAG_BYTE.toInt()) && tag.getBoolean("console_smoke")
             )
         }
 

@@ -18,6 +18,7 @@ class DimensionalCollarItem(val tier: Int) : Item(Properties().stacksTo(16)) {
     }
 
     override fun interactLivingEntity(stack: net.minecraft.world.item.ItemStack, player: Player, target: LivingEntity, hand: InteractionHand): InteractionResult {
+        if (!target.isAlive || target.isDeadOrDying) return InteractionResult.FAIL
         if (player.level().isClientSide) return InteractionResult.SUCCESS
         val accepted = FontCompanions.mark(player, target, tier)
         if (accepted && !player.abilities.instabuild) stack.shrink(1)

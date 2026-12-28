@@ -30,6 +30,8 @@ interface RunWorldBackend {
 
     fun tick(server: MinecraftServer)
 
+    fun stop(server: MinecraftServer) = Unit
+
     fun clearPlayer(playerId: UUID)
 
     fun isPlayerInRun(player: ServerPlayer, handle: ActiveSiteHandle): Boolean
@@ -82,17 +84,18 @@ sealed interface PreparedSiteResult {
 
 sealed interface PreparedSiteStatus {
     data class Preparing(val detail: String) : PreparedSiteStatus
-    data class Ready(val spawnPos: BlockPos) : PreparedSiteStatus
+    data class Ready(val spawnPos: BlockPos?) : PreparedSiteStatus
     data class Failed(val reason: String) : PreparedSiteStatus
 }
 
 sealed interface ActiveSiteResult {
-    data class Accepted(val handle: ActiveSiteHandle, val spawnPos: BlockPos) : ActiveSiteResult
+    data class Accepted(val handle: ActiveSiteHandle, val spawnPos: BlockPos?) : ActiveSiteResult
     data class Rejected(val reason: String) : ActiveSiteResult
 }
 
 sealed interface EnterRunResult {
     data object Entered : EnterRunResult
+    data class Preparing(val detail: String) : EnterRunResult
     data class Rejected(val reason: String) : EnterRunResult
 }
 

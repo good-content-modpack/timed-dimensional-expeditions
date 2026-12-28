@@ -6,8 +6,13 @@
   "refmap": "timed_expeditions.refmap.json",
   "mixins": [
     "StructureTemplatePoolAccessor",
+    "ChanceShrinePoolMixin",
+    "FontStructureManagerAccessor",
+    "FontStructureStartMixin",
     "SuspendedChunkMixin",
     "SuspendedLevelChunkMixin",
+    "SuspendedProtoChunkMixin",
+    "SuspendedRBPLevelMixin",
     "SuspendedIslandPhysicsMixin"
   ],
   "injectors": {

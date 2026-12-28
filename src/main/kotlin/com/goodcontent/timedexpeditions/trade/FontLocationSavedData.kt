@@ -27,6 +27,17 @@ class FontLocationSavedData private constructor(
 ) : SavedData() {
     fun snapshot(): List<FontLocation> = locations.values.toList()
 
+    /** Read-only bounded-radius query; does not copy unrelated discoveries or load chunks. */
+    internal fun nearestInRadius(level: ResourceKey<Level>, origin: BlockPos, radius: Int,
+                                 valid: (FontLocation) -> Boolean): FontLocation? {
+        if (radius < 0) return null
+        if (radius == 0) return locations[key(level, origin)]?.takeIf(valid)
+        val limit = radius.toDouble() * radius
+        return locations.values.asSequence().filter { it.level == level && it.pos.distSqr(origin) <= limit }
+            .filter(valid).minWithOrNull(compareBy<FontLocation> { it.pos.distSqr(origin) }
+                .thenBy { it.definitionId }.thenBy { it.pos.asLong() })
+    }
+
     /** Read-only membership check, including locations whose chunks are currently absent. */
     fun contains(level: ResourceKey<Level>, pos: BlockPos, definitionId: String): Boolean =
         locations[key(level, pos)]?.definitionId == definitionId
@@ -50,7 +61,9 @@ class FontLocationSavedData private constructor(
     }
 
     fun recordMapSale(definitionId: String) {
-        mapsSold[definitionId] = (mapsSold[definitionId] ?: 0L) + 1L
+        val prior = mapsSold[definitionId] ?: 0L
+        if (prior == Long.MAX_VALUE) return
+        mapsSold[definitionId] = prior + 1L
         setDirty()
     }
 
@@ -139,6 +152,7 @@ class FontLocationSavedData private constructor(
             val list = tag.getList("locations", Tag.TAG_COMPOUND.toInt())
             for (index in 0 until list.size) {
                 val entry = list.getCompound(index)
+                if (!entry.contains("pos", Tag.TAG_LONG.toInt())) continue
                 val levelId = ResourceLocation.tryParse(entry.getString("level")) ?: continue
                 if (levelId != Level.OVERWORLD.location()) continue
                 val definition = entry.getString("definition").takeIf(String::isNotBlank) ?: continue

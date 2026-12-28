@@ -8,7 +8,8 @@ data class ObeliskModifier(
     val stat: ChargeStat,
     val bonusPercent: Int
 ) {
-    fun applyTo(baseValue: Int): Int = (baseValue * (1.0 + bonusPercent / 100.0)).toInt()
+    fun applyTo(baseValue: Int): Int = (baseValue.toLong() * (100L + bonusPercent) / 100L)
+        .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
     fun applyTo(baseValue: Double): Double = baseValue * (1.0 + bonusPercent / 100.0)
     fun reduce(baseValue: Double): Double = baseValue / (1.0 + bonusPercent / 100.0)
 

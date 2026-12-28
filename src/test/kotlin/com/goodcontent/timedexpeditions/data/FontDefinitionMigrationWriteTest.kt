@@ -38,7 +38,7 @@ class FontDefinitionMigrationWriteTest {
         val custom = fonts.resolve("custom.json")
         val broken = fonts.resolve("nether.json")
         val marker = root.resolve(".passive-charge-10-minute-defaults-v1")
-        builtIn.writeText("{\"passiveChargePerTick\": 0.25, \"operatorTag\": \"keep\"}")
+        builtIn.writeText("{\"id\": \"overworld\", \"passiveChargePerTick\": 0.25, \"operatorTag\": \"keep\"}")
         custom.writeText("{\"passiveChargePerTick\": 0.25}")
         broken.writeText("[]")
         assertFailsWith<IllegalStateException> { FontDefinitionMigrations.migrateLegacyPassiveChargeDefaults(root) }
@@ -51,5 +51,40 @@ class FontDefinitionMigrationWriteTest {
         assertEquals("{\"passiveChargePerTick\": 0.25}", custom.readText())
         assertEquals("{\"passiveChargePerTick\": 0.5}", broken.readText())
         assertTrue(Files.size(marker) > 0)
+    }
+
+    @Test
+    fun alreadyMigratedReadOnlyConfigToleratesFailureToWriteMarker() {
+        val fonts = Files.createDirectory(root.resolve("fonts"))
+        val builtIn = fonts.resolve("overworld.json")
+        val contents = """{"id":"overworld","passiveChargePerTick":1.25}"""
+        builtIn.writeText(contents)
+        var attempted = false
+        FontDefinitionMigrations.migrateLegacyPassiveChargeDefaults(root) { marker ->
+            attempted = true
+            throw java.nio.file.AccessDeniedException(marker.toString())
+        }
+        assertTrue(attempted)
+        assertEquals(contents, builtIn.readText())
+        assertTrue(Files.notExists(root.resolve(".passive-charge-10-minute-defaults-v1")))
+        FontDefinitionMigrations.migrateLegacyPassiveChargeDefaults(root)
+        assertTrue(Files.exists(root.resolve(".passive-charge-10-minute-defaults-v1")))
+    }
+
+    @Test
+    fun builtInFilenamesDoNotOverrideDeclaredIdentityOrNullFallback() {
+        val fonts = Files.createDirectory(root.resolve("fonts"))
+        val reused = fonts.resolve("nether.json")
+        val nullable = fonts.resolve("end.json")
+        val customized = "{\"id\": \"custom_font\", \"passiveChargePerTick\": 0.25}"
+        val fallback = "{\"id\": \"end\", \"passiveChargePerTick\": null}"
+        reused.writeText(customized)
+        nullable.writeText(fallback)
+        val catalog = FontCatalogRepository(root, { true }).snapshot()
+        assertEquals(customized, reused.readText())
+        assertEquals(fallback, nullable.readText())
+        assertEquals(0.25, catalog.fonts.getValue("custom_font").passiveChargePerTick)
+        assertEquals(1.25, catalog.fonts.getValue("end").passiveChargePerTick)
+        assertTrue(Files.exists(root.resolve(".passive-charge-10-minute-defaults-v1")))
     }
 }

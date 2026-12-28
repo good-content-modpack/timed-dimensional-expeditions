@@ -92,10 +92,10 @@ class ObeliskBlockEntityRenderer(
     ) {
         val pose = poseStack.last()
         quad(consumer, pose, sprite, minX, y, minZ, minX, y, maxZ, maxX, y, maxZ, maxX, y, minZ, 0.0f, 1.0f, 0.0f, packedLight, alpha, red, green, blue)
-        quad(consumer, pose, sprite, minX, minY, minZ, maxX, minY, minZ, maxX, y, minZ, minX, y, minZ, 0.0f, 0.0f, -1.0f, packedLight, alpha, red, green, blue)
-        quad(consumer, pose, sprite, maxX, minY, maxZ, minX, minY, maxZ, minX, y, maxZ, maxX, y, maxZ, 0.0f, 0.0f, 1.0f, packedLight, alpha, red, green, blue)
-        quad(consumer, pose, sprite, minX, minY, maxZ, minX, minY, minZ, minX, y, minZ, minX, y, maxZ, -1.0f, 0.0f, 0.0f, packedLight, alpha, red, green, blue)
-        quad(consumer, pose, sprite, maxX, minY, minZ, maxX, minY, maxZ, maxX, y, maxZ, maxX, y, minZ, 1.0f, 0.0f, 0.0f, packedLight, alpha, red, green, blue)
+        quad(consumer, pose, sprite, minX, y, minZ, maxX, y, minZ, maxX, minY, minZ, minX, minY, minZ, 0.0f, 0.0f, -1.0f, packedLight, alpha, red, green, blue)
+        quad(consumer, pose, sprite, maxX, y, maxZ, minX, y, maxZ, minX, minY, maxZ, maxX, minY, maxZ, 0.0f, 0.0f, 1.0f, packedLight, alpha, red, green, blue)
+        quad(consumer, pose, sprite, minX, y, maxZ, minX, y, minZ, minX, minY, minZ, minX, minY, maxZ, -1.0f, 0.0f, 0.0f, packedLight, alpha, red, green, blue)
+        quad(consumer, pose, sprite, maxX, y, minZ, maxX, y, maxZ, maxX, minY, maxZ, maxX, minY, minZ, 1.0f, 0.0f, 0.0f, packedLight, alpha, red, green, blue)
     }
 
     private fun renderFluidSurface(

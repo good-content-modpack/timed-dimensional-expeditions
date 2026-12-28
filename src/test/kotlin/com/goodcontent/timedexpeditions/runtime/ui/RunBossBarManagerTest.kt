@@ -30,6 +30,14 @@ class RunBossBarManagerTest {
     }
 
     @Test
+    fun `charge title rounds to the nearest whole percent without changing bar fill`() {
+        assertEquals("Font Charge: 29%", RunBossBarManager.presentation(0.29)?.title)
+        assertEquals(0.29f, RunBossBarManager.presentation(0.29)?.progress)
+        assertEquals("Font Charge: 28%", RunBossBarManager.presentation(0.2849)?.title)
+        assertEquals("Font Charge: 29%", RunBossBarManager.presentation(0.2851)?.title)
+    }
+
+    @Test
     fun `bar reports remaining charge with configured warning colors`() {
         assertEquals(
             FontBossBarPresentation(0.75f, "Font Charge: 75%", BossEvent.BossBarColor.GREEN),

@@ -10,7 +10,7 @@ MODE="${1:-without-c2mef}"
 TIMEOUT_SECONDS="${2:-900}"
 BENCHMARK_COUNTS="${3:-1,5,10,20}"
 validate_timeout "$TIMEOUT_SECONDS"
-[[ "$BENCHMARK_COUNTS" =~ ^[1-9][0-9]{0,8}(,[1-9][0-9]{0,8})*$ ]] || fail 'Counts must be a comma-separated list of positive integers.'
+validate_benchmark_counts "$BENCHMARK_COUNTS"
 case "$MODE" in
   without-c2mef) WITH_C2MEF=false ;;
   with-c2mef) WITH_C2MEF=true ;;
@@ -19,6 +19,10 @@ esac
 
 prepare_isolated_server "$WITH_C2MEF" true
 OUTPUT_FILE="$SERVER_DIR/benchmark.json"
+backup="$SERVER_DIR/original-user_jvm_args.txt"
+cp -- "$SERVER_DIR/user_jvm_args.txt" "$backup"
+JVM_ARGS_BACKUP="$backup"
+install_harness_cleanup
 cat >> "$SERVER_DIR/user_jvm_args.txt" <<EOF_ARGS
 
 -Dinstanceddimensions.benchmark=true
@@ -30,7 +34,9 @@ EOF_ARGS
 
 launch_isolated_server "instance-benchmark-$MODE.log"
 complete() {
-  [[ -s "$OUTPUT_FILE" ]] && python3 -m json.tool "$OUTPUT_FILE" >/dev/null 2>&1
+  [[ -s "$OUTPUT_FILE" ]] && benchmark_output_complete "$OUTPUT_FILE" "$BENCHMARK_COUNTS"
 }
 wait_for_harness_result "$TIMEOUT_SECONDS" "Benchmark did not produce valid results at $OUTPUT_FILE" complete
+finish_isolated_server
+complete || fail "Benchmark producer did not retain valid requested counts at $OUTPUT_FILE"
 printf 'Benchmark completed: %s\n' "$OUTPUT_FILE"

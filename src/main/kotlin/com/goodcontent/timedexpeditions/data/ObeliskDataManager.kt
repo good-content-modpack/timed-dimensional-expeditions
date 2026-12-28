@@ -1,54 +1,96 @@
 package com.goodcontent.timedexpeditions.data
 
 import com.google.gson.GsonBuilder
+import com.google.gson.JsonParser
 import com.mojang.logging.LogUtils
 import com.goodcontent.timedexpeditions.MOD_ID
 import com.goodcontent.timedexpeditions.ObeliskConstants
 import com.goodcontent.timedexpeditions.worldgen.FontSelector
 import net.minecraftforge.fml.ModList
 import net.minecraftforge.fml.loading.FMLPaths
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import kotlin.io.path.createDirectories
 import kotlin.io.path.exists
-import kotlin.io.path.inputStream
 import kotlin.io.path.name
-import kotlin.io.path.outputStream
 import kotlin.random.Random
 
 object ObeliskDataManager {
+    private val repository by lazy {
+        FontCatalogRepository(FMLPaths.CONFIGDIR.get().resolve(MOD_ID),
+            { namespace -> namespace in setOf("minecraft", "forge", MOD_ID) || ModList.get().isLoaded(namespace) },
+            { path -> javaClass.classLoader.getResourceAsStream(path) })
+    }
+
+    fun ensureLoaded() { repository.snapshot() }
+    fun reload() { repository.reload() }
+    fun allDimensionDrinks(): Collection<ObeliskDefinition> = repository.snapshot().fonts.values
+    fun getObelisk(id: String): ObeliskDefinition? = repository.snapshot().fonts[id]
+    fun enabledDimensionDrinks(): List<ObeliskDefinition> = allDimensionDrinks().filter { it.enabled }
+    fun pickRandomObelisk(random: Random = Random.Default): ObeliskDefinition? = FontSelector.select(enabledDimensionDrinks(), random)
+    fun getRewardTable(id: String?): RewardTableDefinition? = id?.let { repository.snapshot().rewards[it] }
+    internal fun rewardForFont(id: String): RewardTableDefinition? = repository.snapshot().rewardForFont(id)
+    fun getWorldgenFamily(id: String?): WorldgenFamilyDefinition? = id?.let { repository.snapshot().families[it] }
+    fun configRootPath(): Path = repository.configRoot
+    fun definitionsPath(): Path = repository.definitionsDir
+    fun rewardsPath(): Path = repository.rewardsDir
+    fun worldgenFamiliesPath(): Path = repository.worldgenFamiliesDir
+}
+
+internal data class FontCatalog(
+    val fonts: Map<String, ObeliskDefinition>, val rewards: Map<String, RewardTableDefinition>,
+    val families: Map<String, WorldgenFamilyDefinition>
+) {
+    fun rewardForFont(id: String): RewardTableDefinition? = rewards[fonts[id]?.rewardTableId ?: "default"]
+}
+
+/** Publish the completed sibling file atomically without overwriting a concurrent writer. */
+internal fun installDefaultIfAbsent(target: Path, write: (OutputStream) -> Unit) {
+    val temporary = Files.createTempFile(target.parent, ".${target.fileName}.", ".tmp")
+    try {
+        Files.newOutputStream(temporary).use(write)
+        try {
+            // An atomic rename can replace the target on POSIX despite omitting REPLACE_EXISTING.
+            Files.createLink(target, temporary)
+        } catch (_: FileAlreadyExistsException) {
+            // An operator or concurrent initialization already installed this name.
+        }
+    } finally {
+        Files.deleteIfExists(temporary)
+    }
+}
+
+internal class FontCatalogRepository(
+    val configRoot: Path,
+    private val namespaceAvailable: (String) -> Boolean,
+    private val bundledResource: (String) -> InputStream? = { null }
+) {
     private val logger = LogUtils.getLogger()
     private val gson = GsonBuilder().setPrettyPrinting().create()
 
-    private val configRoot: Path = FMLPaths.CONFIGDIR.get().resolve(MOD_ID)
-    private val definitionsDir: Path = configRoot.resolve("fonts")
-    private val rewardsDir: Path = configRoot.resolve("rewards")
-    private val worldgenFamiliesDir: Path = configRoot.resolve("site_families")
+    val definitionsDir: Path = configRoot.resolve("fonts")
+    val rewardsDir: Path = configRoot.resolve("rewards")
+    val worldgenFamiliesDir: Path = configRoot.resolve("site_families")
 
-    @Volatile private var loaded = false
-    private var obeliskDefinitions: Map<String, ObeliskDefinition> = emptyMap()
-    private var rewardTables: Map<String, RewardTableDefinition> = emptyMap()
-    private var worldgenFamilies: Map<String, WorldgenFamilyDefinition> = emptyMap()
+    @Volatile private var current: FontCatalog? = null
 
-    fun ensureLoaded() {
-        if (loaded) return
-        reload()
-    }
+    fun snapshot(): FontCatalog = current ?: synchronized(this) { current ?: reload() }
 
+    /** An invalid startup fails with its exact file. A rejected reload never replaces current. */
     @Synchronized
-    fun reload() {
+    fun reload(): FontCatalog {
         copyDefaultsIfMissing()
         FontDefinitionMigrations.migrateLegacyPassiveChargeDefaults(configRoot)
-        obeliskDefinitions = loadDirectory(definitionsDir, ObeliskDefinition::class.java)
-            .mapNotNull(::normalizeObeliskDefinition)
+        val obeliskDefinitions = loadDirectory(definitionsDir, ObeliskDefinition::class.java, ::normalizeObeliskDefinition)
             .associateBy { it.id }
-        rewardTables = loadDirectory(rewardsDir, RewardTableDefinition::class.java)
-            .mapNotNull(::normalizeRewardTable)
+        val rewardTables = loadDirectory(rewardsDir, RewardTableDefinition::class.java, ::normalizeRewardTable)
             .associateBy { it.id }
-        worldgenFamilies = loadDirectory(worldgenFamiliesDir, WorldgenFamilyDefinition::class.java)
-            .mapNotNull(::normalizeWorldgenFamily)
+        val worldgenFamilies = loadDirectory(worldgenFamiliesDir, WorldgenFamilyDefinition::class.java, ::normalizeWorldgenFamily)
             .associateBy { it.id }
-        loaded = true
         val eligible = FontSelector.eligible(obeliskDefinitions.values)
         obeliskDefinitions.values
             .filter { it.enabled && (!it.worldgenWeight.isFinite() || it.worldgenWeight <= 0.0) }
@@ -64,50 +106,19 @@ object ObeliskDataManager {
             "Effective worldgen fonts: {}",
             FontSelector.normalizedWeights(eligible).entries.joinToString { "${it.key}=${it.value}" }.ifEmpty { "none" }
         )
-    }
-
-    fun allDimensionDrinks(): Collection<ObeliskDefinition> {
-        ensureLoaded()
-        return obeliskDefinitions.values
-    }
-
-    fun getObelisk(id: String): ObeliskDefinition? {
-        ensureLoaded()
-        return obeliskDefinitions[id]
-    }
-
-    fun enabledDimensionDrinks(): List<ObeliskDefinition> {
-        ensureLoaded()
-        return obeliskDefinitions.values.filter { it.enabled }
-    }
-
-    fun pickRandomObelisk(random: Random = Random.Default): ObeliskDefinition? {
-        return FontSelector.select(enabledDimensionDrinks(), random)
-    }
-
-    fun getRewardTable(id: String?): RewardTableDefinition? {
-        ensureLoaded()
-        return rewardTables[id ?: return null]
-    }
-
-    fun configRootPath(): Path = configRoot
-
-    fun definitionsPath(): Path = definitionsDir
-
-    fun rewardsPath(): Path = rewardsDir
-
-    fun worldgenFamiliesPath(): Path = worldgenFamiliesDir
-
-    fun getWorldgenFamily(id: String?): WorldgenFamilyDefinition? {
-        ensureLoaded()
-        return worldgenFamilies[id ?: return null]
+        return FontCatalog(java.util.Collections.unmodifiableMap(obeliskDefinitions),
+            java.util.Collections.unmodifiableMap(rewardTables), java.util.Collections.unmodifiableMap(worldgenFamilies))
+            .also { current = it }
     }
 
     private fun normalizeObeliskDefinition(definition: ObeliskDefinition): ObeliskDefinition? {
-        val id = stringOrNull(definition.id)
-        if (id == null) {
-            logger.warn("Ignoring font definition with missing id")
-            return null
+        val id = requireNotNull(stringOrNull(definition.id)) { "missing font id" }
+        listOf("coordinateScale" to definition.coordinateScale, "worldgenWeight" to definition.worldgenWeight,
+            "maxCharge" to definition.maxCharge, "startChargeCost" to definition.startChargeCost,
+            "joinChargeCost" to definition.joinChargeCost, "passiveChargePerTick" to definition.passiveChargePerTick,
+            "runBaseChargePerSecond" to definition.runBaseChargePerSecond,
+            "runPlayerChargePerSecond" to definition.runPlayerChargePerSecond).forEach { (field, value) ->
+            require(value == null || value.isFinite()) { "font '$id': $field must be finite" }
         }
         if (RetiredFontDefinitions.isRetired(id, definition.targetDimension, definition.instanceTemplateId)) {
             logger.info("Skipping retired font definition {} (Ratlantis access has been removed)", id)
@@ -171,19 +182,25 @@ object ObeliskDataManager {
     private fun sanitizeIdList(values: List<String>?): List<String>? =
         values.orEmpty().mapNotNull(::stringOrNull).takeIf { it.isNotEmpty() }
 
-    private fun normalizeRewardTable(table: RewardTableDefinition): RewardTableDefinition? {
-        val id = stringOrNull(table.id)
-        if (id == null) {
-            logger.warn("Ignoring reward table with missing id")
-            return null
-        }
+    private fun normalizeRewardTable(table: RewardTableDefinition): RewardTableDefinition {
+        val id = requireNotNull(stringOrNull(table.id)) { "missing reward table id" }
+        val pools: List<RewardPoolDefinition?> = table.pools.orEmpty()
+        // Existing shipped no_bonus configs used a zero divisor but have no payout at all.
+        val divisor = if (table.damagePerBonusRoll == 0f && pools.isEmpty() && table.killCurrency == null &&
+            table.baseRolls == 0 && table.rollsPerKill == 0) RewardTableDefinition().damagePerBonusRoll
+        else table.damagePerBonusRoll
+        require(divisor.isFinite() && divisor > 0f) { "reward table '$id': damagePerBonusRoll must be finite and positive" }
         return table.copy(
             id = id,
+            damagePerBonusRoll = divisor,
             killCurrency = table.killCurrency?.let { currency ->
                 val item = stringOrNull(currency.item)
                 if (item == null) {
                     null
                 } else {
+                    require(currency.perKill <= MAX_CURRENCY_PER_KILL) {
+                        "reward table '$id': killCurrency.perKill must not exceed $MAX_CURRENCY_PER_KILL"
+                    }
                     currency.copy(
                         item = item,
                         perKill = currency.perKill.coerceAtLeast(1),
@@ -191,31 +208,31 @@ object ObeliskDataManager {
                     )
                 }
             },
-            pools = table.pools.orEmpty().mapNotNull poolLoop@ { pool ->
-                val poolId = stringOrNull(pool.id) ?: return@poolLoop null
-                pool.copy(
-                    id = poolId,
-                    chance = pool.chance.coerceIn(0.0, 1.0),
-                    entries = pool.entries.orEmpty().mapNotNull entryLoop@ { entry ->
-                        val item = stringOrNull(entry.item) ?: return@entryLoop null
-                        entry.copy(
-                            item = item,
-                            minCount = entry.minCount.coerceAtLeast(1),
-                            maxCount = entry.maxCount.coerceAtLeast(entry.minCount.coerceAtLeast(1)),
-                            weight = entry.weight.coerceAtLeast(0)
-                        )
+            pools = pools.mapIndexed { index, rawPool ->
+                val pool = requireNotNull(rawPool) { "reward table '$id': null pool at index $index" }
+                val poolId = requireNotNull(stringOrNull(pool.id)) { "reward table '$id': missing pool id at index $index" }
+                require(pool.chance.isFinite()) { "reward table '$id', pool '$poolId': chance must be finite" }
+                val entries: List<RewardEntryDefinition?> = pool.entries.orEmpty()
+                val normalizedEntries = entries.mapIndexed { entryIndex, rawEntry ->
+                    val entry = requireNotNull(rawEntry) { "reward table '$id', pool '$poolId': null entry at index $entryIndex" }
+                    val item = requireNotNull(stringOrNull(entry.item)) { "reward table '$id', pool '$poolId': missing entry item at index $entryIndex" }
+                    val minCount = entry.minCount.coerceAtLeast(1)
+                    val maxCount = entry.maxCount.coerceAtLeast(minCount)
+                    require(maxCount <= MAX_REWARD_COUNT) {
+                        "reward table '$id', pool '$poolId': entry '$item' count must not exceed $MAX_REWARD_COUNT"
                     }
-                )
+                    entry.copy(item = item, minCount = minCount, maxCount = maxCount, weight = entry.weight.coerceAtLeast(0))
+                }
+                require(normalizedEntries.sumOf { it.weight.toLong() } <= Int.MAX_VALUE) {
+                    "reward table '$id', pool '$poolId': total weight must not exceed ${Int.MAX_VALUE}"
+                }
+                pool.copy(id = poolId, chance = pool.chance.coerceIn(0.0, 1.0), entries = normalizedEntries)
             }
         )
     }
 
-    private fun normalizeWorldgenFamily(family: WorldgenFamilyDefinition): WorldgenFamilyDefinition? {
-        val id = stringOrNull(family.id)
-        if (id == null) {
-            logger.warn("Ignoring worldgen family with missing id")
-            return null
-        }
+    private fun normalizeWorldgenFamily(family: WorldgenFamilyDefinition): WorldgenFamilyDefinition {
+        val id = requireNotNull(stringOrNull(family.id)) { "missing site family id" }
         return family.copy(
             id = id,
             siteShape = stringOrNull(family.siteShape) ?: "altar"
@@ -223,10 +240,6 @@ object ObeliskDataManager {
     }
 
     private fun stringOrNull(value: String?): String? = value?.trim()?.takeIf { it.isNotEmpty() }
-
-    private fun namespaceAvailable(namespace: String): Boolean {
-        return namespace in ALWAYS_AVAILABLE_NAMESPACES || ModList.get().isLoaded(namespace)
-    }
 
     private fun copyDefaultsIfMissing() {
         definitionsDir.createDirectories()
@@ -238,38 +251,35 @@ object ObeliskDataManager {
     }
 
     private fun copyDefaultFolder(resourceFolder: String, targetDir: Path) {
-        val listingStream = javaClass.classLoader.getResourceAsStream("$resourceFolder/.index") ?: return
+        val listingStream = bundledResource("$resourceFolder/.index") ?: return
         listingStream.bufferedReader().useLines { lines ->
             lines.map(String::trim)
                 .filter { it.isNotEmpty() }
                 .forEach { fileName ->
                     val target = targetDir.resolve(fileName)
-                    if (target.exists()) return@forEach
-                    val resource = javaClass.classLoader.getResourceAsStream("$resourceFolder/$fileName") ?: return@forEach
-                    resource.use { input ->
-                        target.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
-                    }
+                    if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) return@forEach
+                    val resource = bundledResource("$resourceFolder/$fileName") ?: return@forEach
+                    resource.use { input -> installDefaultIfAbsent(target) { input.copyTo(it) } }
                 }
         }
     }
 
-    private fun <T> loadDirectory(dir: Path, type: Class<T>): List<T> {
-        if (!dir.exists()) return emptyList()
+    private fun <T : Any> loadDirectory(dir: Path, type: Class<T>, normalize: (T) -> T?): List<T> {
         return Files.list(dir).use { stream ->
-            stream.filter { path -> path.name.endsWith(".json") }
-                .sorted()
-                .map { path ->
-                    path.inputStream().use { input ->
-                        gson.fromJson(input.reader(), type)
+            stream.filter { path -> path.name.endsWith(".json") }.sorted().toList().mapNotNull { path ->
+                try {
+                    Files.newBufferedReader(path).use { input ->
+                        val root = JsonParser.parseReader(input)
+                        require(root.isJsonObject) { "expected a nonempty JSON object" }
+                        normalize(requireNotNull(gson.fromJson(root, type)) { "missing configuration" })
                     }
+                } catch (failure: Exception) {
+                    throw IllegalArgumentException("Invalid Font configuration $path: ${failure.message}", failure)
                 }
-                .toList()
+            }
         }
     }
 
-    private val ALWAYS_AVAILABLE_NAMESPACES = setOf("minecraft", "forge", MOD_ID)
     private val SALIENCE_ASPECTS = setOf(
         "power", "motion", "endurance", "renewal", "control"
     )

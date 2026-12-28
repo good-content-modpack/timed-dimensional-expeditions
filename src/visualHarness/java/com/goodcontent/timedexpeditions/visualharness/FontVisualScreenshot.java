@@ -17,7 +17,7 @@ public final class FontVisualScreenshot {
     private FontVisualScreenshot() { }
 
     static void request(final String name) {
-        if (name.equals("__shutdown__")) {
+        if (name.equals(FontVisualCaptureName.SHUTDOWN)) {
             // Non-shipping control packet: let Minecraft close GL/audio/network before Xvfb.
             System.out.println("FONT_VISUAL shutdown_requested");
             Minecraft.getInstance().stop();

@@ -28,6 +28,50 @@ internal object AetherArrivalTerrainPolicy {
         return cells
     }
 
+    data class Samples(val solid: Boolean, val native: Boolean)
+    private data class Column(val x: Int, val z: Int)
+
+    /** Counts direct loss without allocating a set of support cells. On final admission, reserve
+     * every native face neighbor of a changed cell as potentially support-dependent. */
+    fun overwriteLoss(floor: Cell, offsets: List<Cell>, clearance: Int, minY: Int, submerged: Boolean,
+                      includeNeighborReserve: Boolean, sample: (Cell) -> Samples): Long {
+        val intervals = if (includeNeighborReserve) hashMapOf<Column, IntRange>() else null
+        var lost = 0L
+        fun count(cell: Cell) { if (sample(cell).native) lost++ }
+        for (offset in offsets) {
+            val at = Cell(floor.x + offset.x, floor.y, floor.z + offset.z)
+            val seal = offset.x == 0 && offset.z == 0
+            val top = at.y + if (submerged) (if (seal) 1 else 0) else maxOf(clearance, if (seal) 1 else 0)
+            for (y in at.y..top) count(at.copy(y = y))
+            var bottom = at.y
+            while (bottom > minY) {
+                val witness = sample(at.copy(y = bottom - 1))
+                if (witness.solid) break
+                if (witness.native) lost++
+                bottom--
+            }
+            intervals?.put(Column(at.x, at.z), bottom..top)
+        }
+        if (intervals == null) return lost
+        val shellBounds = hashMapOf<Column, IntRange>()
+        fun extend(column: Column, span: IntRange) {
+            val old = shellBounds[column]
+            shellBounds[column] = if (old == null) span else minOf(old.first, span.first)..maxOf(old.last, span.last)
+        }
+        for ((column, span) in intervals) {
+            extend(column, maxOf(minY, span.first - 1)..(span.last + 1))
+            extend(column.copy(x = column.x - 1), span)
+            extend(column.copy(x = column.x + 1), span)
+            extend(column.copy(z = column.z - 1), span)
+            extend(column.copy(z = column.z + 1), span)
+        }
+        for ((column, range) in shellBounds) {
+            val direct = intervals[column]
+            for (y in range) if (direct == null || y !in direct) count(Cell(column.x, y, column.z))
+        }
+        return lost
+    }
+
     fun requiresFirstArrivalCensus(dimension: String, hasArrival: Boolean): Boolean =
         dimension == "aether:the_aether" && !hasArrival
 

@@ -2,8 +2,11 @@ import hashlib
 import io
 import json
 import struct
+import tempfile
 import zipfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 import check_native_diagnostics as d
 
 
@@ -94,6 +97,49 @@ class NativeDiagnosticsTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'sha256 mismatch'):
                         d.check_hash(prior_bytes, current_classes[mixin])
 
+    def test_validate_inputs_rejects_duplicate_mapped_class(self):
+        contents = io.BytesIO()
+        name = 'net/minecraftforge/common/ForgeConfigSpec.class'
+        with zipfile.ZipFile(contents, 'w') as jar:
+            jar.writestr(name, b'first')
+            with self.assertWarns(UserWarning):
+                jar.writestr(name, b'second')
+        with tempfile.TemporaryDirectory() as temp:
+            mapped = Path(temp) / 'mapped.jar'
+            mapped.write_bytes(contents.getvalue())
+            with patch.object(d, 'MAPPED', mapped), patch.object(d, 'NETTY', mapped), \
+                 patch.object(d, 'LANGUAGES', {}), patch.object(d, 'check_hash'):
+                with self.assertRaisesRegex(ValueError, 'expected exactly one archive entry'):
+                    d.validate_inputs()
+
+    def test_message_free_throwable_headers_fail_with_or_without_envelope(self):
+        messages = ['java.lang.NullPointerException', 'Caused by: java.io.EOFException',
+                    'Exception in thread "worker" java.lang.StackOverflowError']
+        for message in messages:
+            for header in (message, record(message)):
+                with self.subTest(header=header):
+                    failures, _ = d.scan_operations([header, '\tat example.Work.run(Work.java:12)'])
+                    self.assertEqual([1], [number for number, _ in failures])
+
+    def test_main_requires_a_timestamp_valid_record_in_each_log(self):
+        valid = record('server started', level='INFO')
+        invalid = valid.replace('17Oct2026', '99Oct2026')
+        with tempfile.TemporaryDirectory() as temp, patch.object(d, 'validate_inputs'):
+            run = Path(temp)
+            (run / 'logs').mkdir()
+            (run / 'native-diagnostic-inputs.json').write_text(json.dumps(dict(self.metadata, nonce='test', directory=temp)))
+            (run / 'native-diagnostic-nonce').write_text('test')
+            logs = tuple(run / 'logs' / name for name in ('debug.log', 'latest.log'))
+            for log in logs:
+                log.write_text(valid)
+            self.assertEqual(0, d.main(run))
+            for log in logs:
+                for text in ('', 'truncated\n', invalid, valid + '\nCaused by: java.io.EOFException\n'):
+                    with self.subTest(log=log.name, text=text):
+                        log.write_text(text)
+                        self.assertEqual(1, d.main(run))
+                log.write_text(valid)
+
     def test_exact_optional_targets_language_metadata_and_union_inputs(self):
         self.metadata['dist'] = 'CLIENT'
         lines = []
@@ -132,6 +178,19 @@ class NativeDiagnosticsTest(unittest.TestCase):
         failures, counts = d.inspect([record(self.header, logger), record(self.key, logger, thread='Server thread')], self.metadata)
         self.assertEqual([], failures)
         self.assertEqual(1, counts['unclassified-warning'])
+
+    def test_unknown_config_header_resets_registered_defaults_context(self):
+        logger = 'net.minecraftforge.common.ForgeConfigSpec/CORE'
+        unknown = 'Configuration file /fresh/config/unregistered.toml is not correct. Correcting'
+        _, counts = d.inspect([record(self.header, logger), record(unknown, logger), record(self.key, logger)], self.metadata)
+        self.assertEqual({'registered-native-first-defaults': 1, 'unclassified-warning': 2}, counts)
+
+    def test_loopback_fixture_rejects_duplicate_alias_and_continuation_properties(self):
+        canonical = 'online-mode=false\nserver-ip=127.0.0.1\n'
+        self.assertTrue(d.loopback_offline_properties('# saved fixture\n' + canonical))
+        for invalid in ('server-ip=0.0.0.0\n', 'online-mode=true\n', 'server\\u002dip=0.0.0.0\n',
+                        'server-ip : 0.0.0.0\n', 'other=continued\\\n', 'motd=x\vserver-ip=0.0.0.0\n'):
+            self.assertFalse(d.loopback_offline_properties(canonical + invalid), invalid)
 
     def test_client_assets_and_offline_notices_are_diagnostics_not_count_gates(self):
         self.metadata['dist'] = 'CLIENT'

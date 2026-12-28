@@ -4,6 +4,7 @@ Run this controller under that same full-lifetime fcntl.lockf lease; it never in
 No synthetic pointer input. Screenshots come from Minecraft's native framebuffer callback.
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -20,6 +21,52 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def unexpected_exits(processes, requested_quits=()):
+    gone = []
+    for label, process, _ in processes:
+        code = process.poll()
+        if code is not None and not (label in requested_quits and code == 0):
+            gone.append((label, code))
+    return gone
+
+
+def signal_owned_group(process, signum):
+    try:
+        os.killpg(process.pid, signum)
+    except ProcessLookupError:
+        pass  # The owned group exited after the previous liveness observation.
+
+
+@contextmanager
+def cleanup_signals(previous):
+    # Do not allow a repeated interrupt to abandon the bounded cleanup and evidence.
+    for signum in previous:
+        signal.signal(signum, signal.SIG_IGN)
+    signal.alarm(0)
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def record_failure(summary, detail):
+    summary['status'] = 'failed'
+    if 'error' in summary:
+        summary.setdefault('cleanup_errors', []).append(detail)
+    else:
+        summary['error'] = detail
+
+
+def verify_final_digests(summary, expected, read=digest):
+    for path, value in expected.items():
+        try:
+            if read(path) != value:
+                record_failure(summary, f'Artifact bytes changed during fixture: {path}')
+        except OSError as failure:
+            record_failure(summary, f'Cannot read fixture artifact {path}: {failure}')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--launch", type=Path, required=True)
@@ -30,14 +77,15 @@ def main():
     args = parser.parse_args()
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
-    launch = json.loads(args.launch.read_text())
     processes = []
+    requested_quits = set()
     handles = []
+    expected_digests = {}
     findings = []
     captures = []
     summary = {"schema": "bc.celestial_font_visual.v1", "status": "running", "software_rendering": True,
-               "encounter_acceptance": False, "launch_sha256": digest(args.launch), "provider": str(args.provider.resolve()),
-               "provider_sha256": digest(args.provider), "captures": captures, "findings": findings}
+               "encounter_acceptance": False, "provider": str(args.provider.resolve()),
+               "captures": captures, "findings": findings}
     server = None
 
     def text(path):
@@ -61,7 +109,7 @@ def main():
             match = re.search(pattern, text(path)[offset:])
             if match:
                 return match
-            dead = [(label, process.returncode) for label, process, _ in processes if process.poll() is not None]
+            dead = unexpected_exits(processes, requested_quits)
             if dead:
                 raise RuntimeError("Owned runtime exited during observation: " + repr(dead))
             time.sleep(0.25)
@@ -90,10 +138,6 @@ def main():
     # A declared non-shipping definition override holds each reservoir state steady for both
     # native framebuffer captures. Production idle regeneration remains covered by the full gate.
     definition_source = Path(__file__).resolve().parents[1] / "src/main/resources/defaults/fonts/nether.json"
-    definition = json.loads(definition_source.read_text())
-    definition["passiveChargePerTick"] = 0.0
-    summary["fixture_overrides"] = {"definition_source": str(definition_source),
-        "definition_source_sha256": digest(definition_source), "passiveChargePerTick": 0.0}
 
     def prepare_definition(directory):
         (directory / "native-diagnostic-nonce").write_text(uuid.uuid4().hex)
@@ -165,14 +209,24 @@ def main():
     def abort(signum, _frame):
         raise TimeoutError("Controller deadline/signal " + str(signum))
 
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGALRM):
-        signal.signal(sig, abort)
+    previous = {sig: signal.signal(sig, abort) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGALRM)}
     signal.alarm(2400)
     try:
+        launch_bytes = args.launch.read_bytes()
+        launch = json.loads(launch_bytes)
+        summary["launch_sha256"] = expected_digests[args.launch] = hashlib.sha256(launch_bytes).hexdigest()
+        summary["provider_sha256"] = expected_digests[args.provider] = digest(args.provider)
+        definition_bytes = definition_source.read_bytes()
+        definition = json.loads(definition_bytes)
+        definition["passiveChargePerTick"] = 0.0
+        summary["fixture_overrides"] = {"definition_source": str(definition_source),
+            "definition_source_sha256": hashlib.sha256(definition_bytes).hexdigest(), "passiveChargePerTick": 0.0}
         (root / "tmp").mkdir()
         summary["font_artifact"] = launch["font_artifact"]
-        if digest(Path(summary["font_artifact"]["path"])) != summary["font_artifact"]["sha256"]:
+        font_path = Path(summary["font_artifact"]["path"])
+        if digest(font_path) != summary["font_artifact"]["sha256"]:
             raise AssertionError("Font candidate changed since source-runtime preparation")
+        expected_digests[font_path] = summary["font_artifact"]["sha256"]
         server_command = launch["server"]["command"]
         classpath = server_command[server_command.index("-cp") + 1].split(os.pathsep)
         summary["providers"] = {}
@@ -186,7 +240,9 @@ def main():
             mapping_inputs = dict(line.split("=", 1) for line in Path(str(mapped[0]) + ".input").read_text().splitlines() if "=" in line)
             if mapping_inputs.get("orig") != hashlib.sha1(raw.read_bytes()).hexdigest():
                 raise AssertionError("Forge mapped provider does not bind current canonical bytes: " + name)
-            summary["providers"][name] = {**canonical, "mapped": str(mapped[0]), "mapped_sha256": digest(mapped[0])}
+            expected_digests[raw] = canonical["sha256"]
+            mapped_sha256 = expected_digests[mapped[0]] = digest(mapped[0])
+            summary["providers"][name] = {**canonical, "mapped": str(mapped[0]), "mapped_sha256": mapped_sha256}
         if Path(launch["providers"]["better-celestial-events"]["path"]).resolve() != args.provider.resolve():
             raise AssertionError("Requested celestial provider differs from prepared source")
         summary["native_libraries"] = {str((args.native_library_dir / name).resolve()): digest(args.native_library_dir / name)
@@ -230,7 +286,11 @@ def main():
             wait_for(log, r"Loaded [0-9]+ advancements", 90)
             clients.append((player, directory, log))
             command("gamemode spectator " + player)
+        offset = len(text(server_log))
         command("fontvisual prepare FontA nether forest")
+        scene = wait_for(server_log, r"FONT_VISUAL (ready=nether|prepare failed:[^\n]+)", 180, offset)
+        if scene.group(1) != "ready=nether":
+            raise RuntimeError(scene.group(0))
         command("fontvisual view FontB close")
         for event in ("thin_veil", "spirit_fair", "wandering_lights", "open_ways"):
             command("celestial force " + event)
@@ -274,67 +334,71 @@ def main():
         summary["error"] = repr(failure)
         raise
     finally:
-        signal.alarm(0)
-        # Ask native clients to stop normally, keeping Xvfb alive until GL/audio close.
-        # Exit 1 from prematurely removing their X connection is never accepted.
-        if summary["status"] == "passed_observations_visual_review_pending":
+        with cleanup_signals(previous):
             try:
-                for player, _, _ in clients:
-                    command("fontvisual quit " + player)
-                for label, process, _ in processes:
-                    if label.startswith("client-") and process.wait(timeout=45) != 0:
-                        raise RuntimeError(label + " did not exit cleanly: " + str(process.returncode))
-            except (OSError, subprocess.TimeoutExpired, RuntimeError) as failure:
-                summary["status"] = "failed"
-                summary["error"] = "Native client shutdown failed: " + repr(failure)
-        # No producer or fixture survives either outcome; evidence remains only for active review.
-        if server is not None and server.poll() is None:
-            try:
-                server.stdin.write("stop\n")
-                server.stdin.flush()
-            except (BrokenPipeError, OSError):
-                pass
-        for prefix in ("client-", "xvfb-"):
-            for label, process, _ in reversed(processes):
-                if label.startswith(prefix) and process.poll() is None:
-                    os.killpg(process.pid, signal.SIGTERM)
+                # Keep Xvfb alive until both clients have had a chance to exit normally.
+                if summary["status"] == "passed_observations_visual_review_pending":
                     try:
-                        process.wait(timeout=20)
+                        for player, _, _ in clients:
+                            requested_quits.add("client-" + player)
+                            command("fontvisual quit " + player)
+                        for label, process, _ in processes:
+                            if label.startswith("client-") and process.wait(timeout=45) != 0:
+                                raise RuntimeError(label + " did not exit cleanly: " + str(process.returncode))
+                    except (OSError, subprocess.TimeoutExpired, RuntimeError) as failure:
+                        record_failure(summary, "Native client shutdown failed: " + repr(failure))
+                if server is not None and server.poll() is None:
+                    try:
+                        server.stdin.write("stop\n")
+                        server.stdin.flush()
+                    except OSError as failure:
+                        record_failure(summary, "Cannot request native server shutdown: " + repr(failure))
+                for prefix in ("client-", "xvfb-"):
+                    for label, process, _ in reversed(processes):
+                        if label.startswith(prefix) and process.poll() is None:
+                            try:
+                                signal_owned_group(process, signal.SIGTERM)
+                                process.wait(timeout=20)
+                            except subprocess.TimeoutExpired:
+                                signal_owned_group(process, signal.SIGKILL)
+                            except OSError as failure:
+                                record_failure(summary, f"Could not clean up {label}: {failure!r}")
+                deadline = time.monotonic() + 90
+                for label, process, _ in processes:
+                    try:
+                        process.wait(timeout=max(0.1, deadline - time.monotonic()))
                     except subprocess.TimeoutExpired:
-                        os.killpg(process.pid, signal.SIGKILL)
-                        process.wait(timeout=15)
-        deadline = time.monotonic() + 90
-        for _, process, _ in processes:
-            try:
-                process.wait(timeout=max(0.1, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=15)
-        if (summary["status"] == "passed_observations_visual_review_pending"
-                and (server is None or server.returncode != 0)):
-            summary["status"] = "failed"
-            summary["error"] = "Native server did not exit cleanly"
-        if "font_artifact" in summary and digest(Path(summary["font_artifact"]["path"])) != summary["font_artifact"]["sha256"]:
-            summary["status"] = "failed"
-            summary["error"] = "Font candidate changed during the source-runtime fixture"
-        if digest(args.provider) != summary["provider_sha256"] or any(
-                digest(item["path"]) != item["sha256"] or digest(item["mapped"]) != item["mapped_sha256"]
-                for item in summary.get("providers", {}).values()):
-            summary["status"] = "failed"
-            summary["error"] = "Provider bytes changed during the focused fixture"
-        summary["process_cleanup"] = {"complete": all(p.poll() is not None for _, p, _ in processes),
-                                      "processes": [{"label": label, "pid": p.pid, "exit": p.returncode} for label, p, _ in processes]}
-        for handle in handles:
-            handle.close()
-        # Deliberately report all warnings/errors for semantic classification, never a blanket whitelist.
-        for label, _, log in processes:
-            for number, line in enumerate(text(log).splitlines(), 1):
-                if re.search(r"\b(WARN|ERROR|FATAL)\b", line):
-                    findings.append({"process": label, "line": number, "message": line})
-        if findings and summary["status"] == "passed_observations_visual_review_pending":
-            summary["status"] = "observations_complete_diagnostics_review_pending"
-        (root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-        print(json.dumps({"status": summary["status"], "summary": str(root / "summary.json")}))
+                        try:
+                            signal_owned_group(process, signal.SIGKILL)
+                            process.wait(timeout=15)
+                        except (OSError, subprocess.TimeoutExpired) as failure:
+                            record_failure(summary, f"Could not reap {label}: {failure!r}")
+                if (summary["status"] == "passed_observations_visual_review_pending"
+                        and (server is None or server.returncode != 0)):
+                    record_failure(summary, "Native server did not exit cleanly")
+                verify_final_digests(summary, expected_digests)
+            except Exception as failure:
+                record_failure(summary, "Visual fixture teardown failed: " + repr(failure))
+            finally:
+                summary["process_cleanup"] = {"complete": all(p.poll() is not None for _, p, _ in processes),
+                    "processes": [{"label": label, "pid": p.pid, "exit": p.returncode} for label, p, _ in processes]}
+                for handle in handles:
+                    try:
+                        handle.close()
+                    except OSError as failure:
+                        record_failure(summary, "Cannot close fixture log: " + repr(failure))
+                # Report all warnings/errors for semantic classification, never a blanket whitelist.
+                for label, _, log in processes:
+                    try:
+                        for number, line in enumerate(text(log).splitlines(), 1):
+                            if re.search(r"\b(WARN|ERROR|FATAL)\b", line):
+                                findings.append({"process": label, "line": number, "message": line})
+                    except OSError as failure:
+                        record_failure(summary, f"Cannot read {label} log: {failure!r}")
+                if findings and summary["status"] == "passed_observations_visual_review_pending":
+                    summary["status"] = "observations_complete_diagnostics_review_pending"
+                (root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+                print(json.dumps({"status": summary["status"], "summary": str(root / "summary.json")}))
     if summary["status"] == "failed":
         raise AssertionError(summary.get("error", "Focused fixture failed"))
 

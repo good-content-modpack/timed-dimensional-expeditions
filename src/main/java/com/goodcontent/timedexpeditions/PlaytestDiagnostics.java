@@ -18,12 +18,7 @@ public final class PlaytestDiagnostics {
     }
     @SubscribeEvent public static void stopped(ServerStoppedEvent event) { LOG.reset("server"); }
 
-    @Mod.EventBusSubscriber(modid = "timed_expeditions", value = net.minecraftforge.api.distmarker.Dist.CLIENT)
-    public static final class ClientLifecycle {
-        @SubscribeEvent public static void disconnect(net.minecraftforge.client.event.ClientPlayerNetworkEvent.LoggingOut event) {
-            LOG.reset("client");
-        }
-    }
+    // All expedition observations are server-owned, including in an integrated server.
 
     @Mod.EventBusSubscriber(modid = "timed_expeditions", bus = Mod.EventBusSubscriber.Bus.MOD)
     public static final class Startup {

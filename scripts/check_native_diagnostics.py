@@ -135,15 +135,15 @@ def validate_inputs(client=False):
             'net/minecraft/sounds/SoundEvents.class': '718fde508138fb35c01c91ddb9f969cb622b8d265037b75be6b1d7873320ae95',
             'net/minecraft/server/dedicated/DedicatedServer.class': 'ff3419741829f8ef4359e7dda8093252c4bce0a4f3ee02da001f1da5ea868228'
         }.items():
-            check_hash(jar.read(name), digest)
+            check_entry_hash(jar, name, digest)
     with zipfile.ZipFile(module_file('fmlloader', 'f5e1a5315fd58dac53a85327f29eb1dafbe326cd')) as jar:
-        check_hash(jar.read('net/minecraftforge/fml/loading/FMLConfig.class'), '65ac0669310f3a98e1de85654c124f535acacd721f7bfeec80db3001d3ef2cd0')
-        check_hash(jar.read('net/minecraftforge/fml/loading/moddiscovery/ModFileParser.class'), 'cd22bc9b84fecd997b60e42e9a667bc0c4c3a65469500aa6a9f683829072389c')
+        check_entry_hash(jar, 'net/minecraftforge/fml/loading/FMLConfig.class', '65ac0669310f3a98e1de85654c124f535acacd721f7bfeec80db3001d3ef2cd0')
+        check_entry_hash(jar, 'net/minecraftforge/fml/loading/moddiscovery/ModFileParser.class', 'cd22bc9b84fecd997b60e42e9a667bc0c4c3a65469500aa6a9f683829072389c')
     with zipfile.ZipFile(provider('cross-mod-fixes-and-tweaks', 'cross-mod-fixes-and-tweaks-0.1.9.jar')) as jar:
         validate_compat_inputs(jar, client_targets={TARGETS[target][1] for target in CLIENT_TARGETS})
     with zipfile.ZipFile(provider('better-celestial-events', 'better-celestial-events-0.1.0.jar')) as jar:
-        check_hash(jar.read('better_celestial_events.mixins.json'), '99f22292a3e93963902bb53ce18a09633b6f205cfe3fc98feb994cd39030216f')
-        cls = jar.read('com/bettercontent/celestial/mixin/SleepingOverhaulMixin.class')
+        check_entry_hash(jar, 'better_celestial_events.mixins.json', '99f22292a3e93963902bb53ce18a09633b6f205cfe3fc98feb994cd39030216f')
+        cls = read_entry(jar, 'com/bettercontent/celestial/mixin/SleepingOverhaulMixin.class')
         check_hash(cls, '169988da4c9f630fb9f33221ff584777eaf92edb9851bc5734bacca8234796ba')
         if b'org/spongepowered/asm/mixin/Pseudo' not in cls:
             raise ValueError('Sleeping target ceased to be @Pseudo')
@@ -155,8 +155,8 @@ def validate_inputs(client=False):
         for suffix, digest in {'json': 'd4ea27980006208a198c7f181e25aab6d6abeea49518c8ddbd5fac2edc80d515',
              'vsh': 'dad84bd4d8e538c775704199d3953055e12ec76450904ad46f39073982161cde',
              'fsh': '968b666a761dd7c3641b4aa852ce266680db57f82e3bb8d4218d8c7af51312d4'}.items():
-            check_hash(jar.read(base + suffix), digest)
-        if jar.read(base + 'vsh').count(b'Sampler2') != 1 or b'Sampler2' in jar.read(base + 'fsh'):
+            check_entry_hash(jar, base + suffix, digest)
+        if read_entry(jar, base + 'vsh').count(b'Sampler2') != 1 or b'Sampler2' in read_entry(jar, base + 'fsh'):
             raise ValueError('Vanilla sampler became live')
     sound = CACHE / 'forge_gradle/assets/objects/40/40a4222b7ada165fa98cb9215129aeb8d9b6b379'
     check_hash(sound.read_bytes(), '52131d187d88128bde6dcd808768213543f01503fab3ed6a51b2002d5a4c279c')
@@ -189,6 +189,8 @@ def classify(thread, logger, message, metadata, contexts):
         if message == f'Configuration file {metadata["directory"]}/config/fml.toml is not correct. Correcting':
             return 'native-loader-first-defaults'
     if logger == 'net.minecraftforge.common.ForgeConfigSpec/CORE' and (thread in ('main', 'Server thread', 'Render thread') or re.fullmatch(r'modloading-worker-[0-9]+', thread)):
+        if message.startswith('Configuration file '):
+            contexts.pop(thread, None)
         if message in metadata['corrections']:
             contexts[thread] = message
             return 'registered-native-first-defaults'
@@ -217,7 +219,7 @@ FAILED_OPERATION = re.compile(
     r'Registry Object not present:|(?:registry|registries|script|mixin)[^\n]*(?:failed|failure|corrupt)|'
     r'corrupt(?:ed|ion)?[^\n]*(?:chunk|world|save|data)|(?:chunk|world|save|data)[^\n]*corrupt(?:ed|ion)?|'
     r'^\s*(?:Caused by: |Suppressed: |Exception in thread "[^"]+" )?'
-    r'(?:[a-zA-Z_$][\w$]*\.)*(?:\w*Exception|\w*Error):', re.I)
+    r'(?:[a-zA-Z_$][\w$]*\.)*(?:\w*Exception|\w*Error)(?::|\s*$)', re.I)
 
 
 def operation_failed(line):
@@ -328,6 +330,32 @@ def inspect(lines, metadata):
     return failures, dict(counts)
 
 
+def has_timestamped_record(lines):
+    for line in lines:
+        record = RECORD.fullmatch(line.rstrip('\n'))
+        if record:
+            try:
+                datetime.datetime.strptime(record[1], '%d%b%Y %H:%M:%S.%f')
+            except ValueError:
+                continue
+            return True
+    return False
+
+
+def loopback_offline_properties(text):
+    """Recognize only a canonical unambiguous subset of Java server.properties."""
+    properties = {}
+    for raw in text.split('\n'):
+        line = raw.removesuffix('\r')
+        if not line.strip(' \t\f') or line.lstrip(' \t\f').startswith(('#', '!')):
+            continue
+        entry = re.fullmatch(r'([A-Za-z0-9_.-]+)=([^\\\x00-\x1f]*)', line)
+        if entry is None or entry.group(1) in properties:
+            return False
+        properties[entry.group(1)] = entry.group(2)
+    return properties.get('online-mode') == 'false' and properties.get('server-ip') == '127.0.0.1'
+
+
 def main(directory):
     directory = directory.resolve()
     metadata = json.loads((directory / 'native-diagnostic-inputs.json').read_text())
@@ -335,11 +363,15 @@ def main(directory):
     if metadata['nonce'] != (directory / 'native-diagnostic-nonce').read_text().strip() or Path(metadata['directory']) != directory:
         raise ValueError('Native metadata is not from this invocation/directory')
     properties = (directory / 'server.properties').read_text() if (directory / 'server.properties').exists() else ''
-    metadata['loopback_offline'] = {'online-mode=false', 'server-ip=127.0.0.1'} <= set(properties.splitlines())
+    metadata['loopback_offline'] = loopback_offline_properties(properties)
     failed = False
     for filename in ('debug.log', 'latest.log'):
         log = directory / 'logs' / filename
-        failures, counts = inspect(log.read_text().splitlines(keepends=True), metadata)
+        lines = log.read_text().splitlines(keepends=True)
+        failures, counts = inspect(lines, metadata)
+        if not has_timestamped_record(lines):
+            print(f'No timestamp-valid record in {log}', file=sys.stderr)
+            failed = True
         print('Font native classified diagnostics:', filename, json.dumps(counts, sort_keys=True))
         for number, line in failures:
             print(f'UNCLASSIFIED {log}:{number}: {line}', file=sys.stderr)

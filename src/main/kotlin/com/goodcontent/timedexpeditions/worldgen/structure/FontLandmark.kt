@@ -21,6 +21,15 @@ internal enum class FontLandmark(val id: String) {
 
     companion object {
         fun forId(id: String) = values().firstOrNull { it.id == id }
+
+        fun available(id: String, exists: (String) -> Boolean): FontLandmark? =
+            forId(id)?.takeIf { it.required.all(exists) }
+
+        internal fun insetBasinAxis(coordinate: Int): Int = when (Math.floorMod(coordinate, 16)) {
+            0 -> coordinate + 1
+            15 -> coordinate - 1
+            else -> coordinate
+        }
     }
 
     val plan: Map<BlockPos, String> by lazy {
@@ -35,6 +44,17 @@ internal enum class FontLandmark(val id: String) {
                 COMB -> cells()
             }
         }
+    }
+
+    private val surfaceId: String get() = when (this) {
+        ISLES -> "aether:holystone"
+        MAW -> "minecraft:netherrack"
+        COMB -> "the_bumblezone:porous_honeycomb_block"
+    }
+
+    private val required: Set<String> by lazy {
+        plan.values.filterNot { it.endsWith("_flower") || it.endsWith("_leaves") || it == "minecraft:crimson_roots" }
+            .toSet() + surfaceId
     }
 
     private fun MutableMap<BlockPos, String>.islands() {
@@ -170,23 +190,39 @@ internal enum class FontLandmark(val id: String) {
     }
 
     private val columns by lazy { plan.entries.groupBy { it.key.x to it.key.z } }
+    private val basinCenters by lazy { plan.filterValues { it == "minecraft:lava" }.keys.toList() }
 
-    fun place(level: WorldGenLevel, box: BoundingBox, center: BlockPos, seed: Long) {
+    private fun fittedColumns(center: BlockPos): Map<Pair<Int, Int>, List<Map.Entry<BlockPos, String>>> {
+        if (this != MAW) return columns
+        val fitted = plan.toMutableMap()
+        val basins = basinCenters.map { source ->
+            val blocks = plan.filterKeys { abs(it.x - source.x) <= 1 && abs(it.z - source.z) <= 1 && it.y in 0..2 }
+            blocks.keys.forEach(fitted::remove)
+            val dx = insetBasinAxis(center.x + source.x) - center.x - source.x
+            val dz = insetBasinAxis(center.z + source.z) - center.z - source.z
+            blocks.mapKeys { (pos, _) -> pos.offset(dx, 0, dz) }
+        }
+        basins.forEach(fitted::putAll)
+        return fitted.entries.groupBy { it.key.x to it.key.z }
+    }
+
+    internal fun canFillFoundation(state: net.minecraft.world.level.block.state.BlockState): Boolean =
+        state.block !is net.minecraft.world.level.block.LiquidBlock && state.fluidState.isEmpty &&
+            !state.hasBlockEntity() && state.canBeReplaced()
+
+    fun place(level: WorldGenLevel, box: BoundingBox, center: BlockPos, seed: Long, fitBasins: Boolean) {
         if (!box.intersects(center.x - 15, center.z - 15, center.x + 15, center.z + 15)) return
         val palette = mutableMapOf<String, Block>()
         fun resolve(id: String) = palette.getOrPut(id) { BuiltInRegistries.BLOCK.get(ResourceLocation(id)) }
-        val surface = resolve(when (this) {
-            ISLES -> "aether:holystone"
-            MAW -> "minecraft:netherrack"
-            COMB -> "the_bumblezone:porous_honeycomb_block"
-        })
+        val surface = resolve(surfaceId)
         if (surface == Blocks.AIR) return
+        val placement = if (fitBasins) fittedColumns(center) else columns
         val lava = mutableListOf<BlockPos>()
         val heightmap = if (level is net.minecraft.server.level.ServerLevel) Heightmap.Types.OCEAN_FLOOR else Heightmap.Types.OCEAN_FLOOR_WG
         for (dx in -14..14) for (dz in -14..14) {
             val base = center.offset(dx, 0, dz)
             if (!box.isInside(base)) continue
-            val column = columns[dx to dz]
+            val column = placement[dx to dz]
             // Structures precede trees. Break up plantable soil just outside the court,
             // tapering the native apron into the outer ring without removing existing trees.
             val distance = dx * dx + dz * dz
@@ -212,7 +248,8 @@ internal enum class FontLandmark(val id: String) {
                 if (bottom <= 1) {
                     for (y in ground.y + 1 until base.y + bottom) {
                         val pos = BlockPos(base.x, y, base.z)
-                        if (box.isInside(pos) && level.getBlockState(pos).canBeReplaced())
+                        if (!box.isInside(pos) || level.isOutsideBuildHeight(pos)) continue
+                        if (canFillFoundation(level.getBlockState(pos)))
                             level.setBlock(pos, surface.defaultBlockState(), Block.UPDATE_CLIENTS)
                     }
                 }

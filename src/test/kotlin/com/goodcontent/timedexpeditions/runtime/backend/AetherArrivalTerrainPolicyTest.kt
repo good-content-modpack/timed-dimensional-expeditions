@@ -6,6 +6,22 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
 class AetherArrivalTerrainPolicyTest {
+    @kotlin.test.Test fun streamingCensusCountsOnlyWritesAndReservesExposedNativePlant() {
+        val policy = AetherArrivalTerrainPolicy
+        val floor = AetherArrivalTerrainPolicy.Cell(10, 12, 20)
+        val positions = listOf(AetherArrivalTerrainPolicy.Cell(0, 0, 0), AetherArrivalTerrainPolicy.Cell(1, 0, 0))
+        val observations = mutableMapOf<AetherArrivalTerrainPolicy.Cell, Int>()
+        fun probe(cell: AetherArrivalTerrainPolicy.Cell): AetherArrivalTerrainPolicy.Samples {
+            observations.merge(cell, 1, Int::plus)
+            return AetherArrivalTerrainPolicy.Samples(cell.y <= 9, cell == floor || cell == floor.copy(y = 16))
+        }
+        kotlin.test.assertEquals(1L, policy.overwriteLoss(floor, positions, 3, 0, false, false, ::probe))
+        kotlin.test.assertTrue(observations.values.all { it == 1 })
+        val loss = policy.overwriteLoss(floor, positions, 3, 0, false, true, ::probe)
+        kotlin.test.assertEquals(2L, loss)
+        kotlin.test.assertFalse(policy.qualifies(listOf(1025L) + List(8) { 0L }, loss))
+    }
+
     private val policy = AetherArrivalTerrainPolicy
     private fun nine(total: Long): List<Long?> = listOf(total) + List(8) { 0L }
     private fun palette(vararg entries: Pair<String, Long>): Long? =
@@ -134,7 +150,7 @@ class AetherArrivalTerrainPolicyTest {
         val enter = body("override fun enterPlayer(", "override fun returnPlayer(")
         val reject = enter.indexOf("?: return EnterRunResult.Rejected(\"no safe first arrival is available")
         assertTrue(reject >= 0)
-        for (operation in listOf("normalizedArrivalTeleportPos", "record.updatedGameTime =",
+        for (operation in listOf("arrivalLandingIsSafe", "record.updatedGameTime =",
             "player.teleportTo(", "playerBindings[player.uuid] =")) assertTrue(enter.indexOf(operation) > reject)
         assertFalse(enter.contains("ensureArrivalAnchor("))
     }
@@ -145,28 +161,40 @@ class AetherArrivalTerrainPolicyTest {
         assertTrue(enter.contains("val spawn = if (cached != null)"))
         val validation = enter.indexOf("if (!validCachedSeal(level, cached)) return EnterRunResult.Rejected")
         assertTrue(validation >= 0 && enter.indexOf("resolveFirstArrival(") > validation)
-        assertTrue(enter.contains("if (cached != null) spawn else normalizedArrivalTeleportPos"))
+        val landingCheck = enter.indexOf("if (!arrivalLandingIsSafe(level, player, spawn))")
+        assertTrue(landingCheck > validation && landingCheck < enter.indexOf("player.teleportTo("))
+        assertTrue(enter.contains("Vec3.atBottomCenterOf(spawn)"))
         val resolve = body("private fun resolveFirstArrival(", "internal fun ensureArrivalAnchor(")
         assertTrue(resolve.contains("record.backendLevelKey.location().toString(), false"))
         assertTrue(resolve.contains("val spawn = resolvedFloor.above(2).immutable()"))
-        val aether = resolve.substringAfter("if (AetherArrivalTerrainPolicy.requiresFirstArrivalCensus(")
-            .substringBefore("} else {")
-        assertTrue(aether.contains("findAetherFloor(level, desired.x, desired.z, config.spawnSearchRadius) ?: return null"))
+        assertTrue(resolve.contains("val aether = AetherArrivalTerrainPolicy.requiresFirstArrivalCensus("))
+        val aether = resolve.substringAfter("val resolvedFloor = if (aether) {").substringBefore("} else {")
+        assertTrue(aether.contains("val floor = preparedFloor ?: return null"))
+        assertTrue(aether.contains("val fresh = chunks.map { key -> countNativeAether(level, key) }"))
+        assertTrue(aether.contains("qualifies(fresh, overwrittenNativeAether(level, floor, includeNeighborReserve = true))"))
         assertFalse(aether.contains("emergencySpawnY"))
         assertTrue(resolve.substringAfter(aether).contains("emergencySpawnY(level) - 1"))
-        assertTrue(resolve.indexOf("ensureArrivalAnchor(level, resolvedFloor)") > resolve.indexOf("?: return null"))
+        val write = resolve.indexOf("ensureArrivalAnchor(level, resolvedFloor)")
+        assertTrue(write > resolve.indexOf("?: return null"))
+        assertTrue(resolve.indexOf("safeSubmergedAnchor(level, resolvedFloor)") in 1 until write)
+        val afterWriteCensus = resolve.indexOf("if (aether && !AetherArrivalTerrainPolicy.qualifies(")
+        val finalValidation = resolve.indexOf("!validCachedSeal(level, spawn) || !arrivalLandingIsSafe(level, player, spawn)")
+        assertTrue(afterWriteCensus in (write + 1) until finalValidation)
+        assertTrue(finalValidation < resolve.indexOf("record.spawnPos = spawn"))
     }
 
     @Test fun exactRuntimeLayoutProjectionIsReadOnlyAndUsesNamespacePalettes() {
         val projection = body("private fun overwrittenNativeAether(", "internal fun findSafeFloor(")
-        assertTrue(projection.contains("ArrivalSiteLayout.floorOffsets()"))
+        assertTrue(source.contains("AETHER_FOOTPRINT = ArrivalSiteLayout.floorOffsets()"))
+        assertTrue(projection.contains("AETHER_FOOTPRINT, ArrivalSiteLayout.CLEARANCE_HEIGHT"))
+        assertTrue(projection.contains("AetherArrivalTerrainPolicy.overwriteLoss("))
         assertTrue(projection.contains("ArrivalSiteLayout.CLEARANCE_HEIGHT"))
         assertTrue(projection.contains("level.minBuildHeight, submerged"))
         assertTrue(projection.contains(".isSolid"))
         assertTrue(projection.contains(".namespace == \"aether\""))
         assertFalse(projection.contains("setBlock"))
         val count = body("private fun countNativeAether(", "private fun overwrittenNativeAether(")
-        assertTrue(count.contains("level.getChunk(key.x, key.z)"))
+        assertTrue(count.contains("level.chunkSource.getChunkNow(key.x, key.z)"))
         assertTrue(count.contains("for (section in chunk.sections)"))
         assertTrue(count.contains("section.states.count"))
         assertTrue(count.contains("amount.toLong()"))
@@ -176,17 +204,18 @@ class AetherArrivalTerrainPolicyTest {
         assertTrue(layout.contains("const val CLEARANCE_HEIGHT = 3"))
     }
 
-    @Test fun boundedMemoSearchFreshlyRecountsAndReprojectsBeforeAcceptance() {
-        val search = body("private fun findAetherFloor(", "private fun countNativeAether(")
-        assertTrue(search.contains("val census = mutableMapOf"))
-        assertTrue(search.contains("searchRadius.coerceAtLeast(0)"))
-        assertTrue(search.contains("for (dx in -radius..radius)"))
-        assertTrue(search.contains("for (dz in -radius..radius)"))
-        assertTrue(search.contains("centeredChunks(columnX, columnZ)"))
+    @Test fun boundedMemoSearchNeverPromotesSynchronouslyOrWritesBeforeAcceptance() {
+        val search = body("private class AetherPreparation(", "private fun countNativeAether(")
+        assertTrue(search.contains("AetherColumnSearch(handle.siteCenter.x, handle.siteCenter.z, config.spawnSearchRadius)"))
+        assertTrue(search.contains("repeat(columns)"))
+        assertTrue(search.contains("repeat(minOf(CENSUS_BUDGET, window.size - counts.size))"))
+        assertTrue(search.contains("centeredChunks(x, z)"))
         assertTrue(search.contains("qualifies(counts, 0)"))
-        assertTrue(search.contains("val fresh = chunks.map"))
-        assertTrue(search.contains("val freshLoss = overwrittenNativeAether(level, candidate)"))
-        assertTrue(search.contains("qualifies(fresh, freshLoss)"))
+        assertTrue(search.contains("qualifies(counts, overwrittenNativeAether(level, candidate))"))
+        assertTrue(search.contains("addRegionTicket("))
+        assertTrue(search.contains("removeRegionTicket("))
+        assertTrue(search.contains("getChunkNow("))
+        assertFalse(search.contains("getChunk("))
         assertFalse(search.contains("setBlock"))
         assertFalse(search.contains("ensureArrivalAnchor"))
     }

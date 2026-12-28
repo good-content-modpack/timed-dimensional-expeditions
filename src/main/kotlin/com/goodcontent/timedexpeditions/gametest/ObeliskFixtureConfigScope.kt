@@ -3,6 +3,9 @@ package com.goodcontent.timedexpeditions.gametest
 import com.goodcontent.timedexpeditions.data.ObeliskDataManager
 import net.minecraft.gametest.framework.GameTestHelper
 import net.minecraft.gametest.framework.GameTestRegistry
+import net.minecraftforge.event.server.ServerStoppingEvent
+import net.minecraftforge.eventbus.api.SubscribeEvent
+import net.minecraftforge.fml.common.Mod
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -62,9 +65,27 @@ internal class FixtureConfigWrites(root: Path) {
     }
 }
 
+/** Idempotent and independent: one bad resource must not prevent the other releases. */
+internal class FixtureTeardown {
+    private val actions = ArrayDeque<() -> Unit>()
+    fun add(action: () -> Unit) { actions.addFirst(action) }
+    fun close() {
+        var error: Throwable? = null
+        while (actions.isNotEmpty()) {
+            try { actions.removeFirst().invoke() } catch (failure: Throwable) {
+                val aggregate = error ?: IllegalStateException("Font fixture resource cleanup failed").also { error = it }
+                aggregate.addSuppressed(failure)
+            }
+        }
+        error?.let { throw it }
+    }
+}
+
 /** The reporter closes this lease after the last callback, including timeout and failed setup. */
+@Mod.EventBusSubscriber(modid = "timed_expeditions")
 object ObeliskFixtureConfigScope {
-    private data class Lease(val batch: String, val writes: FixtureConfigWrites)
+    private data class Lease(val batch: String, val writes: FixtureConfigWrites, val teardown: FixtureTeardown = FixtureTeardown(),
+                             var needsReload: Boolean = false)
     private var active: Lease? = null
 
     internal fun begin(helper: GameTestHelper, batch: String) {
@@ -84,12 +105,34 @@ object ObeliskFixtureConfigScope {
         checkNotNull(active) { "No Font config fixture owns $path" }.writes.write(path, json.encodeToByteArray())
     }
 
-    internal fun restoreWrites() { active?.writes?.restore() }
+    internal fun restoreWrites() { active?.let { if (it.writes.restore()) it.needsReload = true } }
+
+    internal fun defer(action: () -> Unit) { checkNotNull(active).teardown.add(action) }
 
     @JvmStatic
     fun finish(batch: String) {
         val lease = active?.takeIf { it.batch == batch } ?: return
-        if (lease.writes.restore()) ObeliskDataManager.reload()
-        active = null
+        var error: Throwable? = null
+        try {
+            lease.teardown.close()
+        } catch (failure: Throwable) { error = failure }
+        try {
+            if (lease.writes.restore()) lease.needsReload = true
+            if (lease.needsReload) ObeliskDataManager.reload()
+            active = null
+        } catch (failure: Throwable) {
+            if (error == null) error = failure else error.addSuppressed(failure)
+        }
+        error?.let { throw it }
+    }
+
+    @JvmStatic
+    @SubscribeEvent
+    fun onServerStopping(event: ServerStoppingEvent) {
+        ObeliskGameTestSupport.forgetMemoryChannel(event.server)
+        val batch = active?.batch ?: return
+        try { finish(batch) } catch (failure: Throwable) {
+            com.mojang.logging.LogUtils.getLogger().error("Could not complete Font fixture shutdown cleanup for {}", batch, failure)
+        }
     }
 }

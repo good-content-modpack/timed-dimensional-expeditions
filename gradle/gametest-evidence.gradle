@@ -41,7 +41,7 @@ tasks.register('verifyGameTestEvidenceGuard') {
     group = 'verification'
     description = 'Exercises execution-evidence validation without starting Forge.'
     doLast {
-        def fixture = layout.buildDirectory.file('gametest-guard-fixtures/execution.json').get().asFile
+        def fixture = layout.buildDirectory.file("gametest-guard-fixtures/${gameTestRunId}/execution.json").get().asFile
         fixture.parentFile.mkdirs()
         def valid = [profile: 'all', runId: 'current', finished: true,
                      registered: ['required'], results: [[id: 'required', status: 'passed']]]

@@ -15,7 +15,7 @@ internal object FontConstructionPalette {
     fun block(original: Block): Block {
         val path = BuiltInRegistries.BLOCK.getKey(original).path
         if (!path.contains("copper")) return original
-        return when {
+        return controlFallback(path) ?: when {
             original is StairBlock -> Blocks.DEEPSLATE_TILE_STAIRS
             original is SlabBlock -> Blocks.DEEPSLATE_TILE_SLAB
             path.contains("shingle") || path.contains("tile") -> Blocks.DEEPSLATE_TILES
@@ -28,6 +28,13 @@ internal object FontConstructionPalette {
             path.contains("cauldron") -> Blocks.CAULDRON
             else -> Blocks.STONE_BRICKS
         }
+    }
+
+    internal fun controlFallback(path: String): Block? = when {
+        path.endsWith("copper_button") -> Blocks.LEVER
+        path.endsWith("copper_pressure_plate") -> Blocks.LIGHT_WEIGHTED_PRESSURE_PLATE
+        path.endsWith("copper_scaffolding") -> Blocks.CHAIN
+        else -> null
     }
 
     fun state(original: BlockState): BlockState {

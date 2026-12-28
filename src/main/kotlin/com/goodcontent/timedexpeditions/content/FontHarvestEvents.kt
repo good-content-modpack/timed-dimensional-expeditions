@@ -1,6 +1,7 @@
 package com.goodcontent.timedexpeditions.content
 
 import com.goodcontent.timedexpeditions.registry.ModBlocks
+import com.goodcontent.timedexpeditions.runtime.run.RunRegistry
 import net.minecraft.network.chat.Component
 import net.minecraftforge.event.level.BlockEvent
 import net.minecraftforge.eventbus.api.SubscribeEvent
@@ -10,7 +11,7 @@ object FontHarvestEvents {
     fun onBreak(event: BlockEvent.BreakEvent) {
         if (!event.state.`is`(ModBlocks.OBELISK.get())) return
         val font = event.level.getBlockEntity(event.pos) as? ObeliskBlockEntity ?: return
-        if (!font.isRunActive()) return
+        if (!RunRegistry.protectsOrigin(font)) return
         event.isCanceled = true
         event.player.displayClientMessage(Component.literal("The Font cannot be harvested during an expedition."), true)
     }

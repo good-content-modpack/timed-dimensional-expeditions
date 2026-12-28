@@ -11,10 +11,10 @@ import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.core.particles.DustParticleOptions
 import net.minecraft.core.particles.ParticleTypes
+import net.minecraft.network.Connection
 import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.Tag
-import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.sounds.SoundEvents
 import net.minecraft.sounds.SoundSource
@@ -23,6 +23,7 @@ import net.minecraft.world.item.ItemStack
 import net.minecraft.world.level.Level
 import net.minecraft.world.level.block.Block
 import net.minecraft.world.level.block.Blocks
+import net.minecraft.world.level.block.WeatheringCopper
 import net.minecraft.world.level.block.entity.BlockEntity
 import net.minecraft.world.level.block.state.BlockState
 import net.minecraftforge.common.capabilities.Capability
@@ -30,11 +31,12 @@ import net.minecraftforge.common.capabilities.ForgeCapabilities
 import net.minecraftforge.common.util.LazyOptional
 import net.minecraftforge.items.IItemHandler
 import net.minecraftforge.items.ItemStackHandler
-import net.minecraftforge.registries.ForgeRegistries.BLOCKS
 import org.joml.Vector3f
 import java.util.UUID
 import kotlin.math.floor
 import kotlin.random.Random
+
+internal fun previousWeatheringCopper(block: Block): Block? = WeatheringCopper.getPrevious(block).orElse(null)
 
 class ObeliskBlockEntity(
     pos: BlockPos,
@@ -70,8 +72,8 @@ class ObeliskBlockEntity(
     private val sidedOutputCap: Int = 8 + Random.nextInt(25)
     private val itemHandler = object : ItemStackHandler(9) {
         override fun onContentsChanged(slot: Int) {
+            // No client menu renders this sided output buffer.
             setChanged()
-            syncToClients()
         }
     }
     private val limitedItemHandler = object : IItemHandler {
@@ -147,6 +149,9 @@ class ObeliskBlockEntity(
     fun fillToCapacity() {
         setChargeStoredForDebug(getModifiedMaxStorage())
     }
+
+    internal fun matchesGeneratedFont(id: String): Boolean =
+        !isRemoved && definitionId == id && (isNaturallyGenerated || generatedMaxCharge != null)
 
     /** Initializes a naturally generated font without emitting neighbor or client updates mid-worldgen. */
     fun initializeGeneratedFont(definitionId: String, maxCharge: Double) {
@@ -248,6 +253,15 @@ class ObeliskBlockEntity(
         current.setBlock(blockPos, blockState.setValue(ObeliskBlock.BOUND, true), Block.UPDATE_CLIENTS)
     }
 
+    internal fun hasScrapableAltarCopper(currentLevel: Level): Boolean {
+        for (dx in -1..1) for (dz in -1..1) {
+            val state = currentLevel.getBlockState(blockPos.offset(dx, -1, dz))
+            val renewed = previousWeatheringCopper(state.block) ?: continue
+            if (renewed.withPropertiesOf(state) != state) return true
+        }
+        return false
+    }
+
     fun scrapeAltarCopperOxidation(currentLevel: Level): Int {
         if (currentLevel.isClientSide) return 0
         var scraped = 0
@@ -255,11 +269,9 @@ class ObeliskBlockEntity(
             for (dz in -1..1) {
                 val pos = blockPos.offset(dx, -1, dz)
                 val state = currentLevel.getBlockState(pos)
-                val renewedBlock = previousCopperStage(state.block) ?: continue
+                val renewedBlock = previousWeatheringCopper(state.block) ?: continue
                 val renewedState = renewedBlock.withPropertiesOf(state)
-                if (renewedState == state) continue
-                currentLevel.setBlock(pos, renewedState, 3)
-                scraped++
+                if (renewedState != state && currentLevel.setBlock(pos, renewedState, 3)) scraped++
             }
         }
         return scraped
@@ -274,7 +286,7 @@ class ObeliskBlockEntity(
             for (dz in -1..1) {
                 val candidatePos = blockPos.offset(dx, -1, dz)
                 val state = currentLevel.getBlockState(candidatePos)
-                val renewedBlock = previousCopperStage(state.block) ?: continue
+                val renewedBlock = previousWeatheringCopper(state.block) ?: continue
                 val renewedState = renewedBlock.withPropertiesOf(state)
                 if (renewedState == state) continue
                 val stage = copperOxidationStage(state.block)
@@ -288,11 +300,10 @@ class ObeliskBlockEntity(
         }
         val target = bestPos ?: return null
         val currentState = currentLevel.getBlockState(target)
-        val renewedBlock = previousCopperStage(currentState.block) ?: return null
+        val renewedBlock = previousWeatheringCopper(currentState.block) ?: return null
         val renewedState = renewedBlock.withPropertiesOf(currentState)
         if (renewedState == currentState) return null
-        currentLevel.setBlock(target, renewedState, 3)
-        return target
+        return target.takeIf { currentLevel.setBlock(target, renewedState, 3) }
     }
 
     private fun playCopperRenewalEffects(level: ServerLevel, targetPos: BlockPos) {
@@ -329,27 +340,7 @@ class ObeliskBlockEntity(
         )
     }
 
-    private fun previousCopperStage(block: Block): Block? {
-        val id = BLOCKS.getKey(block) ?: return null
-        val path = id.path
-        val renewedPath = when {
-            path.contains("oxidized") -> path.replace("oxidized_", "weathered_")
-            path.contains("weathered") -> path.replace("weathered_", "exposed_")
-            path.contains("exposed") -> path.replace("exposed_", "")
-            else -> return null
-        }
-        return BLOCKS.getValue(ResourceLocation(id.namespace, renewedPath)).takeUnless { it == Blocks.AIR }
-    }
-
-    private fun copperOxidationStage(block: Block): Int {
-        val path = (BLOCKS.getKey(block) ?: return 0).path
-        return when {
-            path.contains("oxidized") -> 3
-            path.contains("weathered") -> 2
-            path.contains("exposed") -> 1
-            else -> 0
-        }
-    }
+    private fun copperOxidationStage(block: Block): Int = (block as? WeatheringCopper)?.age?.ordinal ?: 0
 
     fun isCharging(): Boolean = !isRunActive() && chargeStoredInternal < getModifiedMaxStorage()
 
@@ -380,66 +371,37 @@ class ObeliskBlockEntity(
     fun drainCharge(amount: Int): Boolean = drainCharge(amount.toDouble())
 
     fun drainCharge(amount: Double): Boolean {
-        if (amount <= 0.0) return true
-        val totalDrain = amount + fractionalDrainCarry
-        val wholeDrain = floor(totalDrain).toInt()
-        val nextCarry = totalDrain - wholeDrain
-        if (wholeDrain <= 0) {
-            fractionalDrainCarry = nextCarry
-            return true
-        }
-        if (chargeStoredInternal < wholeDrain) {
-            setChargeStored(0)
-            fractionalDrainCarry = 0.0
-            return false
-        }
-        drainStoredCharge(wholeDrain)
-        fractionalDrainCarry = nextCarry
+        val payment = planChargeDrain(chargeStoredInternal, fractionalDrainCarry, amount) ?: return false
+        if (amount == 0.0) return true
+        val carryChanged = fractionalDrainCarry != payment.carry
+        fractionalDrainCarry = payment.carry
+        if (payment.wholeUnits > 0) drainStoredCharge(payment.wholeUnits) else if (carryChanged) markChargeDataDirty()
         return true
     }
 
     fun regenerateCharge(amount: Int): Int = regenerateCharge(amount.toDouble()).toInt()
 
-    fun regenerateCharge(amount: Double): Double {
-        if (amount <= 0.0 || isRunActive()) return 0.0
-        val maxStorage = getModifiedMaxStorage()
-        if (chargeStoredInternal >= maxStorage) {
-            fractionalRegenCarry = 0.0
-            return 0.0
-        }
-        val totalRegen = amount + fractionalRegenCarry
-        val wholeRegen = floor(totalRegen).toInt()
-        fractionalRegenCarry = totalRegen - wholeRegen
-        if (wholeRegen <= 0) return 0.0
-        return fillCharge(wholeRegen).toDouble()
+    fun regenerateCharge(amount: Double): Double = regenerateCharge(amount, checkpoint = true)
+
+    private fun regenerateCharge(amount: Double, checkpoint: Boolean): Double {
+        if (isRunActive()) return 0.0
+        val plan = planChargeRefill(getModifiedMaxStorage() - chargeStoredInternal, fractionalRegenCarry, amount)
+        val carryChanged = fractionalRegenCarry != plan.carry
+        fractionalRegenCarry = plan.carry
+        if (plan.units > 0) return fillCharge(plan.units, checkpoint).toDouble()
+        if (carryChanged && checkpoint) markChargeDataDirty()
+        return 0.0
     }
 
     internal fun advancePassiveRegeneration(gameTime: Long): Double {
         if (isNaturallyGenerated || blockState.`is`(ModBlocks.RETURN_FONT.get())) return 0.0
-        val previousGameTime = lastPassiveRegenGameTime
-        lastPassiveRegenGameTime = gameTime
-        if (previousGameTime == null || gameTime <= previousGameTime) {
-            if (previousGameTime != gameTime) setChanged()
-            return 0.0
-        }
-        if (isRunActive()) return 0.0
-
-        val missingCharge = getModifiedMaxStorage() - chargeStoredInternal
-        if (missingCharge <= 0) return 0.0
-        val rate = getModifiedRegenRate()
-        if (rate <= 0.0) {
-            setChanged()
-            return 0.0
-        }
-
-        val elapsedTicks = gameTime - previousGameTime
-        val regenBudget = minOf(rate * elapsedTicks.toDouble(), missingCharge.toDouble())
-        val regenerated = regenerateCharge(regenBudget)
-        // A successful tank fill checkpoints against the live level clock; restore the exact
-        // supplied clock so explicit catch-up and normal ticking share the same boundary.
-        lastPassiveRegenGameTime = gameTime
-        // Persist the clock even when only the fractional carry changed.
-        setChanged()
+        val previous = lastPassiveRegenGameTime
+        val missing = getModifiedMaxStorage() - chargeStoredInternal
+        val rate = if (missing > 0 && !isRunActive()) getModifiedRegenRate() else 0.0
+        val plan = passiveChargeTick(previous, gameTime, missing, rate)
+        lastPassiveRegenGameTime = plan.checkpoint
+        val regenerated = if (plan.budget > 0) regenerateCharge(plan.budget, checkpoint = false) else 0.0
+        if (regenerated == 0.0 && previous != plan.checkpoint) markChargeDataDirty()
         return regenerated
     }
 
@@ -456,8 +418,7 @@ class ObeliskBlockEntity(
     fun restoreRunCharge(amount: Int): Int = restoreRunCharge(amount.toDouble()).toInt()
 
     fun restoreRunCharge(amount: Double): Double {
-        if (amount <= 0.0) return 0.0
-        if (chargeStoredInternal >= getModifiedMaxStorage()) return 0.0
+        if (!amount.isFinite() || amount <= 0.0) return 0.0
         return fillCharge(floor(amount).toInt()).toDouble()
     }
 
@@ -470,12 +431,16 @@ class ObeliskBlockEntity(
         onChargeStorageChanged()
     }
 
-    private fun fillCharge(amount: Int): Int {
+    private fun fillCharge(amount: Int, checkpoint: Boolean = true): Int {
         if (amount <= 0) return 0
-        val accepted = minOf(amount, getModifiedMaxStorage() - chargeStoredInternal).coerceAtLeast(0)
-        if (accepted <= 0) return 0
+        val capacity = getModifiedMaxStorage()
+        val accepted = minOf(amount, capacity - chargeStoredInternal).coerceAtLeast(0)
         chargeStoredInternal += accepted
-        onChargeStorageChanged()
+        if (chargeStoredInternal >= capacity && fractionalRegenCarry != 0.0) {
+            fractionalRegenCarry = 0.0
+            if (accepted == 0) markChargeDataDirty()
+        }
+        if (accepted > 0) onChargeStorageChanged(checkpoint)
         return accepted
     }
 
@@ -488,10 +453,15 @@ class ObeliskBlockEntity(
         return drained
     }
 
-    private fun onChargeStorageChanged() {
-        checkpointPassiveRegenerationNow()
+    private fun onChargeStorageChanged(checkpoint: Boolean = true) {
+        if (checkpoint) checkpointPassiveRegenerationNow()
         setChanged()
         syncToClients()
+    }
+
+    private fun markChargeDataDirty() {
+        val server = level as? ServerLevel ?: return
+        server.chunkSource.getChunkNow(blockPos.x shr 4, blockPos.z shr 4)?.setUnsaved(true)
     }
 
     fun getInternalItemHandler(): ItemStackHandler = itemHandler
@@ -574,21 +544,25 @@ class ObeliskBlockEntity(
 
     override fun saveAdditional(tag: CompoundTag) {
         super.saveAdditional(tag)
-        tag.putInt("charge_stored", chargeStoredInternal)
+        writeVisibleState(tag)
+        tag.putString("target_template_id", targetTemplateId)
         tag.putDouble("fractional_regen_carry", fractionalRegenCarry)
         tag.putDouble("fractional_drain_carry", fractionalDrainCarry)
         lastPassiveRegenGameTime?.let { tag.putLong(LAST_PASSIVE_REGEN_GAME_TIME_TAG, it) }
+        tag.put("inventory", itemHandler.serializeNBT())
+    }
+
+    private fun writeVisibleState(tag: CompoundTag) {
+        tag.putInt("charge_stored", chargeStoredInternal)
         generatedMaxCharge?.let { tag.putDouble("generated_max_charge", it) }
         tag.putUUID("obelisk_id", obeliskId)
         tag.putString("definition_id", definitionId)
         tag.putBoolean("natural_generated", isNaturallyGenerated)
-        tag.putString("target_template_id", targetTemplateId)
         activeRunId?.let { tag.putUUID("active_run_id", it) }
         tag.putBoolean("beam_visible", beamVisible)
         tag.putInt("beam_color_red", beamColorRed)
         tag.putInt("beam_color_green", beamColorGreen)
         tag.putInt("beam_color_blue", beamColorBlue)
-        tag.put("inventory", itemHandler.serializeNBT())
         tag.putInt("modifier_count", modifiers.size)
         modifiers.forEachIndexed { index, modifier ->
             val modifierTag = CompoundTag()
@@ -599,6 +573,19 @@ class ObeliskBlockEntity(
 
     override fun load(tag: CompoundTag) {
         super.load(tag)
+        readVisibleState(tag, fromDisk = true)
+        fractionalRegenCarry = if (chargeStoredInternal < getModifiedMaxStorage() &&
+            tag.contains("fractional_regen_carry", Tag.TAG_DOUBLE.toInt())) validFraction(tag.getDouble("fractional_regen_carry")) else 0.0
+        fractionalDrainCarry = if (tag.contains("fractional_drain_carry", Tag.TAG_DOUBLE.toInt()))
+            validFraction(tag.getDouble("fractional_drain_carry")) else 0.0
+        lastPassiveRegenGameTime = if (tag.contains(LAST_PASSIVE_REGEN_GAME_TIME_TAG, Tag.TAG_LONG.toInt())) {
+            tag.getLong(LAST_PASSIVE_REGEN_GAME_TIME_TAG)
+        } else null
+        cooldownUntilGameTime = 0L
+        if (tag.contains("inventory")) itemHandler.deserializeNBT(tag.getCompound("inventory"))
+    }
+
+    private fun readVisibleState(tag: CompoundTag, fromDisk: Boolean) {
         if (tag.hasUUID("obelisk_id")) obeliskId = tag.getUUID("obelisk_id")
         definitionId = when {
             tag.contains("definition_id") -> tag.getString("definition_id")
@@ -611,41 +598,32 @@ class ObeliskBlockEntity(
         } else {
             null
         }
-        modifiers = ObeliskModifier.loadSaved(tag).ifEmpty { ObeliskModifier.generateModifiers() }
+        val savedModifiers = ObeliskModifier.loadSaved(tag)
+        modifiers = if (fromDisk) savedModifiers.ifEmpty { ObeliskModifier.generateModifiers() } else savedModifiers
         val capacity = getModifiedMaxStorage()
         chargeStoredInternal = if (tag.contains("charge_stored", Tag.TAG_INT.toInt())) {
             tag.getInt("charge_stored").coerceIn(0, capacity)
         } else {
             capacity
         }
-        fractionalRegenCarry = if (tag.contains("fractional_regen_carry", Tag.TAG_DOUBLE.toInt())) {
-            tag.getDouble("fractional_regen_carry").coerceIn(0.0, 0.999_999)
-        } else {
-            0.0
-        }
-        fractionalDrainCarry = if (tag.contains("fractional_drain_carry", Tag.TAG_DOUBLE.toInt())) {
-            tag.getDouble("fractional_drain_carry").coerceIn(0.0, 0.999_999)
-        } else {
-            0.0
-        }
-        lastPassiveRegenGameTime = if (tag.contains(LAST_PASSIVE_REGEN_GAME_TIME_TAG, Tag.TAG_LONG.toInt())) {
-            tag.getLong(LAST_PASSIVE_REGEN_GAME_TIME_TAG)
-        } else {
-            null
-        }
         activeRunId = if (tag.hasUUID("active_run_id")) tag.getUUID("active_run_id") else null
-        cooldownUntilGameTime = 0L
         beamVisible = !tag.contains("beam_visible") || tag.getBoolean("beam_visible")
         beamColorRed = if (tag.contains("beam_color_red")) tag.getInt("beam_color_red") else Random.nextInt(256)
         beamColorGreen = if (tag.contains("beam_color_green")) tag.getInt("beam_color_green") else Random.nextInt(256)
         beamColorBlue = if (tag.contains("beam_color_blue")) tag.getInt("beam_color_blue") else Random.nextInt(256)
-        if (tag.contains("inventory")) itemHandler.deserializeNBT(tag.getCompound("inventory"))
     }
 
-    override fun getUpdateTag(): CompoundTag = super.getUpdateTag().also(::saveAdditional)
+    override fun getUpdateTag(): CompoundTag = CompoundTag().also(::writeVisibleState)
 
-    override fun getUpdatePacket(): ClientboundBlockEntityDataPacket =
-        ClientboundBlockEntityDataPacket.create(this)
+    override fun handleUpdateTag(tag: CompoundTag) {
+        if (tag.contains("charge_stored", Tag.TAG_INT.toInt())) readVisibleState(tag, fromDisk = false)
+    }
+
+    override fun onDataPacket(connection: Connection, packet: ClientboundBlockEntityDataPacket) {
+        packet.tag?.let(::handleUpdateTag)
+    }
+
+    override fun getUpdatePacket(): ClientboundBlockEntityDataPacket = ClientboundBlockEntityDataPacket.create(this)
 
     override fun <T : Any?> getCapability(cap: Capability<T>, side: Direction?): LazyOptional<T> {
         if (cap == ForgeCapabilities.ITEM_HANDLER && side != null) return itemCapability.cast()
@@ -659,12 +637,14 @@ class ObeliskBlockEntity(
 
     override fun onLoad() {
         super.onLoad()
-        ObeliskRuntimeService.registerLoaded(this)
-        registerNaturalFont()
+        if (level is ServerLevel) {
+            ObeliskRuntimeService.registerLoaded(this)
+            registerNaturalFont()
+        }
     }
 
     override fun setRemoved() {
-        ObeliskRuntimeService.unregisterLoaded(this)
+        if (level is ServerLevel) ObeliskRuntimeService.unregisterLoaded(this)
         super.setRemoved()
     }
 

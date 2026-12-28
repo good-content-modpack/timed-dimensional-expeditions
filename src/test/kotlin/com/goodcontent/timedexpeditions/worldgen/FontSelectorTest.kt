@@ -26,6 +26,7 @@ class FontSelectorTest {
         assertEquals("a", FontSelector.select(definitions, 0.0)?.id)
         assertEquals("z", FontSelector.select(definitions, 0.26)?.id)
         assertEquals("z", FontSelector.select(definitions, 1.0)?.id)
+        kotlin.test.assertFailsWith<IllegalArgumentException> { FontSelector.select(definitions, Double.NaN) }
         assertNull(FontSelector.select(definitions.filter { it.worldgenWeight <= 0.0 }, 0.5))
     }
 

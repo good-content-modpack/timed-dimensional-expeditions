@@ -13,13 +13,23 @@ import kotlin.test.assertTrue
 class DimensionalFontSiteGeneratorTest {
     @Test
     fun currentLayoutAddsTwoStairRungsOnEveryCardinalApproach() {
-        assertEquals(5, DimensionalFontSiteGenerator.LAYOUT_VERSION)
+        assertEquals(6, DimensionalFontSiteGenerator.LAYOUT_VERSION)
         val center = BlockPos(8, 70, 8)
         Direction.Plane.HORIZONTAL.forEach { direction ->
             assertEquals(
                 listOf(center.relative(direction, 2).above(), center.relative(direction).above(2)),
                 DimensionalFontSiteGenerator.altarApproachStairPositions(center, direction)
             )
+        }
+    }
+
+    @Test
+    fun roofStairsFacePerpendicularToTheirEntireEdge() {
+        for (offset in -1..1) {
+            assertEquals(Direction.NORTH, DimensionalFontSiteGenerator.altarRoofFacing(offset, -2))
+            assertEquals(Direction.SOUTH, DimensionalFontSiteGenerator.altarRoofFacing(offset, 2))
+            assertEquals(Direction.WEST, DimensionalFontSiteGenerator.altarRoofFacing(-2, offset))
+            assertEquals(Direction.EAST, DimensionalFontSiteGenerator.altarRoofFacing(2, offset))
         }
     }
 

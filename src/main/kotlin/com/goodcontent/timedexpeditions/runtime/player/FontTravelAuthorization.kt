@@ -5,27 +5,45 @@ import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.level.Level
 import java.util.UUID
 
-/** A one-call capability for Better Dimension Fonts's own entry and return teleports. */
+/** A one-call capability for the Font's own entry and return teleport. */
 object FontTravelAuthorization {
-    private data class Permit(val destination: ResourceKey<Level>)
-    private val permits = ThreadLocal.withInitial { linkedMapOf<UUID, Permit>() }
+    private val permits = ThreadLocal<ScopedTravelPermits<UUID, ResourceKey<Level>>>()
 
     fun <T> authorize(player: ServerPlayer, destination: ResourceKey<Level>, action: () -> T): T {
-        val active = permits.get()
-        check(player.uuid !in active) { "Nested Font travel authorization for ${player.uuid}" }
-        active[player.uuid] = Permit(destination)
+        val scoped = permits.get() ?: ScopedTravelPermits<UUID, ResourceKey<Level>>().also(permits::set)
         return try {
-            action()
+            scoped.authorize(player.uuid, destination, action)
         } finally {
-            active.remove(player.uuid)
-            if (active.isEmpty()) permits.remove()
+            if (scoped.isEmpty()) permits.remove()
         }
     }
 
-    fun permits(player: ServerPlayer, destination: ResourceKey<Level>): Boolean =
-        permits.get()[player.uuid]?.destination == destination
+    fun consume(player: ServerPlayer, destination: ResourceKey<Level>): Boolean =
+        permits.get()?.consume(player.uuid, destination) == true
 
     fun clear(playerId: UUID) {
-        permits.get().remove(playerId)
+        permits.get()?.invalidate(playerId)
     }
+}
+
+/** Tied to the synchronous action and never reusable, even by a reentrant callback. */
+internal class ScopedTravelPermits<K, D> {
+    private data class Permit<D>(val destination: D, var consumed: Boolean = false)
+    private val permits = mutableMapOf<K, Permit<D>>()
+
+    fun <T> authorize(key: K, destination: D, action: () -> T): T {
+        check(key !in permits) { "Nested Font travel authorization for $key" }
+        permits[key] = Permit(destination)
+        return try { action() } finally { permits.remove(key) }
+    }
+
+    fun consume(key: K, destination: D): Boolean {
+        val permit = permits[key] ?: return false
+        if (permit.consumed || permit.destination != destination) return false
+        permit.consumed = true
+        return true
+    }
+
+    fun invalidate(key: K) { permits[key]?.consumed = true }
+    fun isEmpty(): Boolean = permits.isEmpty()
 }

@@ -27,13 +27,17 @@ class ObeliskCelestialGameTests {
             helper.assertTrue(!locator.isValid(level, target), "Harvested loaded target is invalid")
             val far = net.minecraft.core.BlockPos(1000000, 70, 1000000)
             val index = com.goodcontent.timedexpeditions.trade.FontLocationSavedData.get(level.server)
-            index.register(level, far, "nether")
             val before = level.chunkSource.loadedChunksCount
             helper.assertTrue(level.chunkSource.getChunkNow(far.x shr 4, far.z shr 4) == null, "Fixture target must be unloaded")
-            val unknown = locator.nearest(level, far, 0).orElseThrow()
-            helper.assertTrue(locator.isValid(level, unknown), "Unloaded indexed target is unknown, not invalid")
-            helper.assertTrue(level.chunkSource.loadedChunksCount == before && level.chunkSource.getChunkNow(far.x shr 4, far.z shr 4) == null, "Locator must not load or generate chunks")
-            index.unregister(level.dimension(), far)
+            helper.assertTrue(index.snapshot().none { it.level == level.dimension() && it.pos == far }, "Fixture target must not overwrite a saved Font")
+            index.register(level, far, "nether")
+            try {
+                val unknown = locator.nearest(level, far, 0).orElseThrow()
+                helper.assertTrue(locator.isValid(level, unknown), "Unloaded indexed target is unknown, not invalid")
+                helper.assertTrue(level.chunkSource.loadedChunksCount == before && level.chunkSource.getChunkNow(far.x shr 4, far.z shr 4) == null, "Locator must not load or generate chunks")
+            } finally {
+                index.unregister(level.dimension(), far)
+            }
             helper.succeed()
         }
     }

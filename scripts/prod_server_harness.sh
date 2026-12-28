@@ -12,4 +12,5 @@ prepare_isolated_server true false
 launch_isolated_server prod-server.log
 started() { grep -q 'Done (' "$LOG_FILE" 2>/dev/null; }
 wait_for_harness_result "$TIMEOUT_SECONDS" 'Production-artifact smoke server did not start' started
-printf 'Production-artifact smoke server started with staged mods. Log: %s\n' "$LOG_FILE"
+finish_isolated_server
+printf 'Production-artifact smoke server started and stopped cleanly with staged mods. Log: %s\n' "$LOG_FILE"

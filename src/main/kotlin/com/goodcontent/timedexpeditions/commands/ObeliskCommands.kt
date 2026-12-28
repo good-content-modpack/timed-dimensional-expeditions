@@ -249,7 +249,10 @@ object ObeliskCommands {
                     ctx.source.sendSuccess({ Component.literal("Returning to origin font.") }, false)
                     1
                 } else {
-                    ctx.source.sendFailure(Component.literal("Player is not bound to an active font run."))
+                    val remaining = RunRegistry.getRun(player.uuid)
+                    val message = if (remaining == null) "Player is not bound to an active font run."
+                    else "Return failed; player remains bound to Font run ${remaining.runId}. Retry when the destination is available."
+                    ctx.source.sendFailure(Component.literal(message))
                     0
                 }
             }
@@ -289,8 +292,13 @@ object ObeliskCommands {
                 }, false)
 
                 if (record != null) {
-                    val obelisk = record.originLevelKey?.let(ctx.source.server::getLevel)
-                        ?.getBlockEntity(record.originObeliskPos ?: BlockPos.ZERO) as? ObeliskBlockEntity
+                    val originPos = record.originObeliskPos
+                    val origin = record.originLevelKey?.let(ctx.source.server::getLevel)
+                    val obelisk = if (originPos != null && origin != null) {
+                        (origin.chunkSource.getChunkNow(originPos.x shr 4, originPos.z shr 4)
+                            ?.getBlockEntity(originPos, net.minecraft.world.level.chunk.LevelChunk.EntityCreationType.CHECK) as? ObeliskBlockEntity)
+                            ?.takeIf { !it.isRemoved && record.ownsOrigin(it.obeliskId, origin.dimension(), it.blockPos) }
+                    } else null
                     if (obelisk != null) {
                         ctx.source.sendSuccess({
                             Component.literal(
@@ -348,13 +356,18 @@ object ObeliskCommands {
 
         root.then(
             Commands.literal("reload_data").executes { ctx ->
-                ObeliskDataManager.reload()
-                ctx.source.sendSuccess({ Component.literal("Reloaded dimensional font definitions and reward tables.") }, true)
-                1
+                try {
+                    ObeliskDataManager.reload()
+                    ctx.source.sendSuccess({ Component.literal("Reloaded dimensional font definitions, reward tables, and site families.") }, true)
+                    1
+                } catch (failure: Exception) {
+                    ctx.source.sendFailure(Component.literal("Font reload rejected; keeping the previous catalog. ${failure.message}"))
+                    0
+                }
             }
         )
 
-        val smoke = Commands.literal("smoke")
+        val smoke = Commands.literal("smoke").requires { RunRegistry.consoleSmokeEnabled() && it.entity == null }
         smoke.then(
             Commands.literal("status").executes { ctx ->
                 val sites = RunSiteSavedData.get(ctx.source.server).snapshot()
@@ -371,8 +384,8 @@ object ObeliskCommands {
         )
         smoke.then(
             Commands.literal("cleanup").executes { ctx ->
-                val runIds = RunRegistry.snapshot().map { it.id }
-                val cleaned = runIds.count { RunRegistry.finishRun(ctx.source.server, it) }
+                val runIds = RunRegistry.snapshot().filter { it.mayCleanConsoleSmoke() }.map { it.id }
+                val cleaned = runIds.count { RunRegistry.closeConsoleSmokeRun(ctx.source.server, it) }
                 ctx.source.sendSuccess({ Component.literal("FONT_SMOKE CLEANUP cleaned=$cleaned") }, true)
                 cleaned.coerceAtLeast(1)
             }
@@ -408,15 +421,15 @@ object ObeliskCommands {
     }
 
     private fun runConsoleSmoke(source: CommandSourceStack, definitionId: String, cycles: Int): Int {
-        val createdRunIds = linkedSetOf<UUID>()
+        val pending = linkedMapOf<UUID, UUID>()
         val usedSiteIds = linkedSetOf<UUID>()
         val started = System.nanoTime()
         return try {
             repeat(cycles) { cycle ->
-                val result = RunRegistry.beginRun(source.server, UUID.randomUUID(), definitionId)
+                val result = RunRegistry.beginConsoleSmokeRun(source.server, definitionId)
                 val handle = (result as? RunBeginResult.Accepted)?.run
                     ?: error("cycle ${cycle + 1}: ${(result as RunBeginResult.Rejected).reason}")
-                createdRunIds += handle.runId
+                pending[handle.runId] = handle.instanceId
                 usedSiteIds += handle.instanceId
 
                 val record = RunRegistry.get(handle.runId) ?: error("cycle ${cycle + 1}: registry record missing")
@@ -430,10 +443,9 @@ object ObeliskCommands {
                 check(RunSiteSavedData.get(source.server).get(handle.instanceId)?.state == SiteState.ACTIVE) {
                     "cycle ${cycle + 1}: backend site is not active"
                 }
-                check(RunRegistry.finishRun(source.server, handle.runId)) {
+                check(RunRegistry.closeConsoleSmokeRun(source.server, handle.runId)) {
                     "cycle ${cycle + 1}: cleanup rejected"
                 }
-                createdRunIds -= handle.runId
                 check(RunRegistry.get(handle.runId) == null) { "cycle ${cycle + 1}: registry leak" }
                 check(RunSavedData.get(source.server).snapshot().none { it.id == handle.runId }) {
                     "cycle ${cycle + 1}: saved-data leak"
@@ -441,6 +453,7 @@ object ObeliskCommands {
                 check(RunSiteSavedData.get(source.server).get(handle.instanceId)?.state == SiteState.PREPARED) {
                     "cycle ${cycle + 1}: site was not returned to reusable state"
                 }
+                pending.remove(handle.runId)
             }
             check(usedSiteIds.size == 1) { "site reuse failed: allocated ${usedSiteIds.size} sites" }
             val elapsedMs = (System.nanoTime() - started) / 1_000_000
@@ -451,9 +464,15 @@ object ObeliskCommands {
             }, true)
             1
         } catch (failure: Throwable) {
-            createdRunIds.forEach { RunRegistry.finishRun(source.server, it) }
-            logger.error("FONT_SMOKE FAIL template={} cycles={}", definitionId, cycles, failure)
-            source.sendFailure(Component.literal("FONT_SMOKE FAIL ${failure.message ?: failure.javaClass.simpleName}"))
+            val unresolved = cleanupSmokeCycles(pending, failure, { run ->
+                RunRegistry.closeConsoleSmokeRun(source.server, run)
+            }) { run, site ->
+                RunRegistry.get(run) == null && RunSavedData.get(source.server).snapshot().none { it.id == run } &&
+                    RunSiteSavedData.get(source.server).get(site)?.state == SiteState.PREPARED
+            }
+            logger.error("FONT_SMOKE FAIL template={} cycles={} unresolved={}", definitionId, cycles, unresolved, failure)
+            val detail = if (unresolved.isEmpty()) "" else " Unresolved run/site=$unresolved"
+            source.sendFailure(Component.literal("FONT_SMOKE FAIL ${failure.message ?: failure.javaClass.simpleName}$detail"))
             0
         }
     }

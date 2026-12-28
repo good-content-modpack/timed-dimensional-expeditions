@@ -4,7 +4,6 @@ import com.goodcontent.timedexpeditions.ObeliskConstants
 import com.goodcontent.timedexpeditions.content.ObeliskBlockEntity
 import com.goodcontent.timedexpeditions.runtime.run.RunRegistry
 import com.goodcontent.timedexpeditions.runtime.CelestialIntegration
-import com.goodcontent.timedexpeditions.runtime.run.RunState
 import net.minecraft.network.chat.Component
 import net.minecraft.server.level.ServerBossEvent
 import net.minecraft.server.level.ServerPlayer
@@ -29,25 +28,23 @@ object RunBossBarManager {
         val server = event.server
         val openWays = CelestialIntegration.openWays(server)
         if (openWays == null) dawnWarnings.clear()
-        val activeRuns = RunRegistry.currentRuns()
-        val validRunIds = activeRuns.map { it.id }.toSet()
+        val activeRuns = RunRegistry.bossBarRuns()
+        val validRunIds = activeRuns.mapTo(hashSetOf()) { it.id }
 
         activeRuns.forEach { run ->
-            if (run.state != RunState.ACTIVE) {
-                removeBossBar(run.id)
-                return@forEach
+            val originLevel = run.level?.let(server::getLevel)
+            val obelisk = run.pos?.let { pos ->
+                originLevel?.chunkSource?.getChunkNow(pos.x shr 4, pos.z shr 4)?.blockEntities?.get(pos) as? ObeliskBlockEntity
             }
-
-            val originLevel = run.originLevelKey?.let(server::getLevel)
-            val obelisk = run.originObeliskPos?.let { pos -> originLevel?.getBlockEntity(pos) as? ObeliskBlockEntity }
-            if (obelisk == null) {
+            if (obelisk == null || obelisk.isRemoved || obelisk.obeliskId != run.fontId) {
                 removeBossBar(run.id)
                 return@forEach
             }
 
             val free = openWays != null && obelisk.isOpenWaysAvailable()
+            val livePlayers = run.players.mapNotNullTo(linkedSetOf(), server.playerList::getPlayer)
             if (free) {
-                run.activePlayers.mapNotNull(server.playerList::getPlayer).forEach { player ->
+                livePlayers.forEach { player ->
                     val previous = dawnWarnings[player.uuid]?.takeIf { it.first == openWays!!.occurrenceId }?.second ?: 0
                     val stage = warningStage(openWays!!.remainingTicks)
                     if (stage > previous) {
@@ -76,7 +73,6 @@ object RunBossBarManager {
             bossBar.color = presentation.color
             bossBar.name = Component.literal(presentation.title)
 
-            val livePlayers = run.activePlayers.mapNotNull(server.playerList::getPlayer).toSet()
             livePlayers.forEach { player ->
                 if (!bossBar.players.contains(player)) {
                     bossBar.addPlayer(player)
@@ -129,7 +125,7 @@ object RunBossBarManager {
         if (charge >= ObeliskConstants.BOSS_BAR_SHOW_THRESHOLD) return null
         return FontBossBarPresentation(
             progress = charge.toFloat(),
-            title = "Font Charge: ${(charge * 100.0).toInt()}%",
+            title = "Font Charge: ${Math.round(charge * 100.0)}%",
             color = when {
                 charge > ObeliskConstants.BOSS_BAR_GREEN_THRESHOLD -> BossEvent.BossBarColor.GREEN
                 charge > ObeliskConstants.BOSS_BAR_YELLOW_THRESHOLD -> BossEvent.BossBarColor.YELLOW

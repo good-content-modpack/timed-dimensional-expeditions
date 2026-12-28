@@ -1,7 +1,7 @@
 package com.goodcontent.timedexpeditions.data
 
 data class WorldgenFamilyDefinition(
-    val id: String,
+    val id: String = "",
     val enabled: Boolean = true,
     val siteShape: String = "altar"
 )
