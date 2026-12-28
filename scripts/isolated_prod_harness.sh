@@ -27,7 +27,7 @@ verify_artifact_hash() {
 resolve_production_inputs() {
   local require_engine="$1"
   if [[ "$require_engine" == true && -z "${ENGINE_JAR_PATH:-}" ]]; then
-    fail 'Legacy benchmark: set ENGINE_JAR_PATH and ENGINE_JAR_SHA256 to a verified versioned benchmark producer; none is built here.'
+    fail 'Legacy benchmark: Set ENGINE_JAR_PATH and ENGINE_JAR_SHA256 to a verified versioned benchmark producer; none is built here.'
   fi
   FONT_INPUT=$(resolve_jar "${FONT_JAR_PATH:-${ROOT_DIR}/build/libs/timed-dimensional-expeditions-1.0.0.jar}" 'staged Font JAR')
   verify_artifact_hash "$FONT_INPUT" "${FONT_JAR_SHA256:-}" FONT_JAR_SHA256

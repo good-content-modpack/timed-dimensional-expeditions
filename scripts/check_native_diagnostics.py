@@ -30,7 +30,7 @@ TARGETS = {
  'slimeknights.tconstruct.tables.block.entity.table.PartBuilderBlockEntity': ('tconstruct', 'tconstruct.PartBuilderBlockEntityMixin', '6c66e0e7bc4fcb403ccb3ca9128bb0bde8729bb019742cf77d9f08cbcb51e5ae'),
  'slimeknights.tconstruct.tables.block.entity.inventory.PartBuilderContainerWrapper': ('tconstruct', 'tconstruct.PartBuilderContainerWrapperMixin', '3b8654ae478f3971e767c19196e1c9cf0382794169f443c63f8d1c8cfd5ff950'),
  'slimeknights.tconstruct.tables.menu.PartBuilderContainerMenu$PatternSlot': ('tconstruct', 'tconstruct.PartBuilderPatternSlotPlacementMixin', '2bbf782982149d2f73927a68b7c1493abb35f3896064d215f2cffa2e22cea12d'),
- 'com.ferreusveritas.dynamictrees.compat.season.NormalSeasonManager': ('dynamictrees', 'dynamictrees.NormalSeasonManagerMixin', '17bc355695c7bccd809d848d68a19d9c9b07e0455c3fbe5cb0eb5d31502f1e32'),
+ 'com.ferreusveritas.dynamictrees.compat.season.NormalSeasonManager': ('dynamictrees', 'dynamictrees.NormalSeasonManagerMixin', '5c83cb81f3f9e5f72e332eb4a89a42ff9ac3e83ace732dcd8dcdc42db2e424f3'),
  'team.creative.ambientsounds.sound.AmbientSoundEngine': ('ambientsounds', 'ambientsounds.AmbientSoundEngineMixin', 'faa4182e0e77a9e27dcb98554073db84f0dc58ebfd0a1be027efd81c752decad'),
  'slimeknights.tconstruct.tables.client.inventory.PartBuilderScreen': ('tconstruct', 'tconstruct.PartBuilderPatternSlotBackgroundMixin', '11628e183e6c8564c50a596578aedcda31dc94256e7bc9e7669f48bb443f642b'),
  'weather2.weathersystem.fog.FogAdjuster': ('weather2', 'weather2.FogAdjusterMixin', '89e1167376e42495ecd5b6f56f8df70ee0e28bbe094759717cb4b25763de2def')}

@@ -92,6 +92,16 @@ class NativeDiagnosticsTest(unittest.TestCase):
                             self.assertIn(target, current_bytes)
                         self.assertEqual('715aa44737cdb4bba39c08adf5089388475cdd62f96e41bcf6b7753ae33ea04e',
                                          hashlib.sha256(prior_bytes).hexdigest())
+                    elif mixin == 'dynamictrees.NormalSeasonManagerMixin':
+                        # The optional target now delegates context installation rather
+                        # than shadowing a mutable field. Reject the rename-only build.
+                        self.assertNotIn(current_classes[mixin], (prior_digest,
+                            '17bc355695c7bccd809d848d68a19d9c9b07e0455c3fbe5cb0eb5d31502f1e32'))
+                        self.assertIn(b'Lorg/spongepowered/asm/mixin/Pseudo;', current_bytes)
+                        self.assertIn(b'com/goodcontent/crossmodfixes/compat/DynamicTreesSeasonContexts', current_bytes)
+                        self.assertNotIn(b'seasonContextMap', current_bytes)
+                        self.assertEqual('c049d3906c11789a31c2d205f4552970c27e38f3b98b7bc78bd3722d5f5f6826',
+                                         hashlib.sha256(prior_bytes).hexdigest())
                     else:
                         self.assertEqual(prior_digest, hashlib.sha256(prior_bytes).hexdigest())
                     with self.assertRaisesRegex(ValueError, 'sha256 mismatch'):

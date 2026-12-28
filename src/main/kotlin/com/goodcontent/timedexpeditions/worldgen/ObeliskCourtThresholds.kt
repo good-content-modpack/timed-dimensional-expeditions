@@ -32,7 +32,7 @@ private val fallbackModdedCourtPotIds = listOf(
     "supplementaries:potted_flax"
 )
 
-private val moddedCourtPotIds: List<String> by lazy {
+internal val moddedCourtPotIds: List<String> by lazy {
     runCatching {
         BuiltInRegistries.BLOCK.keySet()
             .asSequence()

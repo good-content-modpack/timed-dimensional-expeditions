@@ -290,10 +290,13 @@ class ObeliskDataGameTests {
             val id = BuiltInRegistries.BLOCK.getKey(block)
             val configuredId = com.goodcontent.timedexpeditions.worldgen.pickCourtPotBlockId(false, pos)
             val available = BuiltInRegistries.BLOCK.get(net.minecraft.resources.ResourceLocation(configuredId))
-            if (available == Blocks.AIR) {
+            if (configuredId == "minecraft:potted_dead_bush") {
+                helper.assertTrue(com.goodcontent.timedexpeditions.worldgen.moddedCourtPotIds.none {
+                    BuiltInRegistries.BLOCK.get(net.minecraft.resources.ResourceLocation(it)) != Blocks.AIR
+                }, "Fallback must not replace a registered court plant")
                 helper.assertTrue(block == Blocks.POTTED_DEAD_BUSH, "Expected safe fallback when optional modded plants are absent")
             } else {
-                helper.assertTrue(block == available && id.namespace != "minecraft", "Expected available modded pot $configuredId, found $id")
+                helper.assertTrue(available != Blocks.AIR && block == available && id.namespace != "minecraft", "Expected available modded pot $configuredId, found $id")
             }
             helper.assertTrue(id.path.startsWith("potted_"), "Expected non-dry court pot at $pos to resolve to a potted block, found $id")
         }

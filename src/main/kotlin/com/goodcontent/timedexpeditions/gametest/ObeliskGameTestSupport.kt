@@ -2058,7 +2058,10 @@ object ObeliskGameTestSupport {
         val spawn = level.sharedSpawnPos
         val x = spawn.x + 17 * 16
         val z = spawn.z
-        val y = level.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z) + 2
+        // Load the chosen distant column before querying its heightmap. The
+        // first non-motion-blocking block can still contain vegetation.
+        level.getChunkAt(BlockPos(x, level.minBuildHeight, z))
+        val y = level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) + 2
         val farPos = BlockPos(x, y, z)
         helper.assertTrue(!level.isOutsideBuildHeight(farPos) && level.isEmptyBlock(farPos), "Expected an empty far Font fixture position")
         level.setBlock(farPos, ModBlocks.OBELISK.get().defaultBlockState(), 2)
@@ -2376,26 +2379,27 @@ object ObeliskGameTestSupport {
         recorder: HeadlessClientRecorder
     ): Pair<Connection, Connection>? {
         val client = Connection.connectToLocalServer(address)
-        val peerAddress = client.channel()?.localAddress()
+        // Netty can complete connect before Connection.channelActive publishes the channel.
+        fun peerAddress() = client.channel()?.localAddress()
         val peer = try {
             client.setListener(recorder.listener)
-            waitForLocalPeer(serverConnectionListener, address, peerAddress, client, recorder)
+            waitForLocalPeer(serverConnectionListener, address, client, recorder)
         } catch (error: Throwable) {
-            try { releaseLocalAttempt(serverConnectionListener, address, peerAddress, client) }
+            try { releaseLocalAttempt(serverConnectionListener, address, peerAddress(), client) }
             catch (release: Throwable) { error.addSuppressed(release) }
             throw error
         }
         if (peer != null) return client to peer
-        releaseLocalAttempt(serverConnectionListener, address, peerAddress, client)
+        releaseLocalAttempt(serverConnectionListener, address, peerAddress(), client)
         return null
     }
 
     private fun waitForLocalPeer(listener: net.minecraft.server.network.ServerConnectionListener, address: SocketAddress,
-                                 peerAddress: SocketAddress?, client: Connection, recorder: HeadlessClientRecorder): Connection? {
+                                 client: Connection, recorder: HeadlessClientRecorder): Connection? {
         for (attempt in 0 until 80) {
             listener.tick()
             recorder.pump(client)
-            val peer = exactLocalPeer(listener, address, peerAddress)
+            val peer = exactLocalPeer(listener, address, client.channel()?.localAddress())
             if (peer?.isConnected == true) return peer
             LockSupport.parkNanos(2_000_000L)
         }
