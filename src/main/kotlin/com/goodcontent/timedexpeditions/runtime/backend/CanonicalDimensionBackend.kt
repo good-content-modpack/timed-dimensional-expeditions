@@ -220,6 +220,14 @@ object CanonicalDimensionBackend : RunWorldBackend {
         markSiteDirty(server, immediate = true)
     }
 
+    /** Observe the original landing search without advancing, resetting or replacing it. */
+    internal fun harnessLandingReady(siteId: UUID, runId: UUID): Boolean {
+        val job = checkNotNull(aetherSearches[siteId]) { "Aether landing search missing or expired" }
+        check(job.handle.runId == runId) { "Aether landing search belongs to another run" }
+        job.failure?.let { error(it) }
+        return job.floor != null
+    }
+
     override fun tick(server: MinecraftServer) {
         if (aetherSearches.isEmpty()) return
         val now = gameTime(server)

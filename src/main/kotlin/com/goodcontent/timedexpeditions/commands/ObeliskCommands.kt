@@ -9,7 +9,9 @@ import com.goodcontent.timedexpeditions.content.ObeliskBlockEntity
 import com.goodcontent.timedexpeditions.content.ObeliskBlock
 import com.goodcontent.timedexpeditions.registry.ModBlocks
 import com.goodcontent.timedexpeditions.runtime.ObeliskRuntimeService
+import com.goodcontent.timedexpeditions.runtime.backend.CanonicalDimensionBackend
 import com.goodcontent.timedexpeditions.runtime.backend.RunBackendManager
+import com.goodcontent.timedexpeditions.runtime.run.RunState
 import com.goodcontent.timedexpeditions.runtime.backend.RunSiteSavedData
 import com.goodcontent.timedexpeditions.runtime.backend.SiteState
 import com.goodcontent.timedexpeditions.runtime.run.RunRegistry
@@ -134,7 +136,7 @@ object ObeliskCommands {
                             stage = "spawn_obelisk"
                             if (spawnDebugObelisk(player, template) != 1) return@executes 0
                             stage = "validate_block_entity"
-                            check(player.serverLevel().getBlockEntity(spawnPos) is ObeliskBlockEntity) {
+                            val origin = checkNotNull(player.serverLevel().getBlockEntity(spawnPos) as? ObeliskBlockEntity) {
                                 "harness Font block entity missing at $spawnPos"
                             }
                             val level = player.serverLevel()
@@ -148,7 +150,15 @@ object ObeliskCommands {
                                 "harness Font interaction was not consumed: $result"
                             }
                             stage = "validate_active_run"
-                            check(RunRegistry.getRun(player.uuid) != null) { "harness Font interaction did not bind the player" }
+                            val binding = RunRegistry.getRun(player.uuid)
+                            if (template == "aether" && binding == null) {
+                                val run = checkNotNull(origin.activeRunId?.let(RunRegistry::get))
+                                check(run.state == RunState.ALLOCATED && run.originObeliskPos == spawnPos)
+                                check(!CanonicalDimensionBackend.harnessLandingReady(run.instanceId, run.id))
+                                logger.info("BC_FONT_HARNESS_PREPARING player={} template=aether run={}", player.gameProfile.name, run.id)
+                                return@executes 1
+                            }
+                            check(binding != null && binding.runId == origin.activeRunId) { "harness Font interaction did not bind the player" }
                             logger.info("BC_FONT_HARNESS_ENTER player={} template={} origin={}", player.gameProfile.name, template, spawnPos)
                             1
                         } catch (failure: Throwable) {
@@ -158,6 +168,35 @@ object ObeliskCommands {
                         }
                     })
             )
+            // First-time Aether travel requires a second drink after the asynchronous terrain census.
+            root.then(Commands.literal("harness_continue").then(Commands.argument("runId", UuidArgument.uuid()).executes { ctx ->
+                val player = ctx.source.playerOrException
+                val id = UuidArgument.getUuid(ctx, "runId")
+                try {
+                    val run = checkNotNull(RunRegistry.get(id))
+                    val level = player.serverLevel()
+                    check(run.state == RunState.ALLOCATED && run.definitionId == "aether" && run.originLevelKey == level.dimension())
+                    check(RunRegistry.getRun(player.uuid) == null)
+                    val pos = checkNotNull(run.originObeliskPos)
+                    check(player.blockPosition().offset(2, 0, 2) == pos && level.hasChunkAt(pos))
+                    val origin = checkNotNull(level.getBlockEntity(pos) as? ObeliskBlockEntity)
+                    check(origin.obeliskId == run.obeliskId && origin.activeRunId == id)
+                    if (!CanonicalDimensionBackend.harnessLandingReady(run.instanceId, id)) {
+                        logger.info("BC_FONT_HARNESS_PREPARING player={} template=aether run={}", player.gameProfile.name, id)
+                        return@executes 1
+                    }
+                    val block = level.getBlockState(pos).block
+                    check(block === ModBlocks.OBELISK.get() && block is ObeliskBlock)
+                    val result = block.useAsEmptyHand(level, pos, player, InteractionHand.MAIN_HAND)
+                    check(result == InteractionResult.CONSUME || result == InteractionResult.SUCCESS)
+                    check(RunRegistry.getRun(player.uuid)?.runId == id) { "Second drink did not bind the original Aether run" }
+                    logger.info("BC_FONT_HARNESS_ENTER player={} template=aether origin={}", player.gameProfile.name, pos)
+                    1
+                } catch (failure: Throwable) {
+                    logger.error("BC_FONT_HARNESS_ENTER_FAILED player={} template=aether run={}", player.gameProfile.name, id, failure)
+                    throw failure
+                }
+            }))
             root.then(Commands.literal("harness_abandon").executes { ctx ->
                 val player = ctx.source.playerOrException
                 check(RunRegistry.abandonForHarness(player)) { "harness Font run could not be closed without return travel" }
